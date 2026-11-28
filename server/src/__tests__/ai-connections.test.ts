@@ -33,7 +33,7 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, activityLog, agentApiKeys, assets, authUsers, companies, agents, projects, projectAccessMembers, projectWorkspaces, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, agentApiKeys, assets, authUsers, companies, agents, projects, projectAccessMembers, projectWorkspaces, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, issueCreateIdempotencyKeys, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
@@ -152,7 +152,7 @@ describe("managed AI connections", () => {
       id, name: id, email: `${id}@example.test`, createdAt: now, updatedAt: now,
     })));
     await db.insert(companyMemberships).values(users.map(principalId => ({
-      companyId, principalId, principalType: "user", status: "active", membershipRole: "owner",
+      companyId, principalId, principalType: "user", status: "active", membershipRole: "operator",
     })));
     const grants = await Promise.all(users.map(id => create(id, id)));
     const [project] = await db.insert(projects).values({
@@ -210,6 +210,10 @@ describe("managed AI connections", () => {
           repositoryId: "83", workspaceId: workspace.id, ...body });
       await launch(0, { repositoryId: "999" }).expect(403);
       await launch(0, { workspaceId: randomUUID() }).expect(403);
+      const secondMembership = and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, users[1]));
+      await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(secondMembership);
+      await launch(1).expect(403);
+      await db.update(companyMemberships).set({ membershipRole: "operator" }).where(secondMembership);
       const roots = await Promise.all([launch(0), launch(1)]);
       for (const root of roots) expect(root.status, String(root.body.error)).toBe(202);
       expect(roots.map(root => root.body.authorizationGeneration)).toEqual(grants.map(grant => grant.grantId));
@@ -225,8 +229,13 @@ describe("managed AI connections", () => {
       await db.update(issues).set({
         originFingerprint: createHash("sha256").update(JSON.stringify(legacyBody)).digest("hex"),
       }).where(eq(issues.id, legacyFixture.body.issueId));
+      const receipt = eq(issueCreateIdempotencyKeys.issueId, legacyFixture.body.issueId);
+      const aged = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+      await db.update(issueCreateIdempotencyKeys).set({ createdAt: aged }).where(receipt);
+      await launch(1).expect(202);
       const legacyIds = { repositoryId: undefined, workspaceId: undefined };
       await launch(0, { ...legacyIds, requestId: legacyRequestId }).expect(202).expect(legacyFixture.body);
+      expect(await db.select().from(issueCreateIdempotencyKeys).where(receipt)).toHaveLength(1);
       await launch(0, { requestId: legacyRequestId }).expect(202).expect(legacyFixture.body);
       await launch(0, { ...legacyIds, requestId: legacyRequestId, description: "Different request" }).expect(409);
       await launch(0, { requestId: legacyRequestId, repositoryId: "999" }).expect(403);
@@ -547,6 +556,18 @@ describe("managed AI connections", () => {
           ...report, runId: run.id, issueId: issue.id, authorizationGeneration: grant.grantId,
           sourceBase64: bytes.toString("base64"),
         });
+        const [replacement] = await db.insert(projectWorkspaces).values({
+          companyId, projectId: project.id, name: "Replacement checkout", repoUrl, repoRef: "main",
+          metadata: workspace.metadata,
+        }).returning();
+        const agentIds = [approved.id, other.id];
+        vi.stubEnv("PAPERCLIP_UNTZR_SCOPES", JSON.stringify([{ ...scope, workspaceId: replacement.id, agentIds }]));
+        vi.stubEnv("PAPERCLIP_GITHUB_APP_PROJECTS", JSON.stringify([{ ...binding, workspaceId: replacement.id, agentIds }]));
+        getObject.mockClear();
+        await fetchSource().expect(403);
+        expect(getObject).not.toHaveBeenCalled();
+        vi.stubEnv("PAPERCLIP_UNTZR_SCOPES", JSON.stringify([{ ...scope, agentIds }]));
+        vi.stubEnv("PAPERCLIP_GITHUB_APP_PROJECTS", JSON.stringify([{ ...binding, agentIds }]));
         getObject.mockImplementationOnce(async (...args) => ({
           ...await originalGetObject(...args),
           stream: Readable.from([Buffer.alloc(bytes.length)]),

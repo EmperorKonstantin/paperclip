@@ -65,7 +65,7 @@ export async function resolveUntzrScope(db: Db, subject: string, companyId: stri
     .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
     .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
       eq(companyMemberships.principalId, scope.userId), eq(companyMemberships.status, "active"),
-      inArray(companyMemberships.membershipRole, ["owner", "admin", "member"])));
+      inArray(companyMemberships.membershipRole, ["owner", "admin", "operator", "member"])));
   if (!membership) throw forbidden("The mapped Untzr user must be an active company member");
   await assertTaskWorkspaceSourceProjectAccess(db,
     { type: "board", source: "session", userId: scope.userId, isInstanceAdmin: false }, companyId, projectId);
@@ -104,8 +104,8 @@ export async function assertUntzrExecution(db: Db, execution: UntzrExecution, in
   }
   const scope = await resolveUntzrScope(db, execution.subject, execution.companyId, execution.projectId, env);
   const stage = execution.stageAgents[input.agentId];
-  if (scope.userId !== execution.userId || scope.repository !== execution.repository ||
-      scope.repositoryId !== execution.repositoryId || scope.ref !== execution.ref ||
+  if (scope.userId !== execution.userId || scope.workspaceId !== execution.workspaceId ||
+      scope.repository !== execution.repository || scope.repositoryId !== execution.repositoryId || scope.ref !== execution.ref ||
       !scope.agentIds.includes(input.agentId) || !stage || stage.adapter !== input.adapter ||
       stage.harness !== agentHarnessType(input.adapter, input.config) ||
       stage.harness !== (execution.provider === "openai" ? "codex_local" : "claude_local") ||

@@ -10770,6 +10770,7 @@ export function issueService(db: Db) {
           const idempotencyKeyRetentionCutoff = new Date(
             Date.now() - ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS,
           );
+          // Keep publisher receipts for the lifetime of the pinned handoff.
           await tx.execute(sql`
             delete from ${issueCreateIdempotencyKeys}
             where ${issueCreateIdempotencyKeys.id} in (
@@ -10777,6 +10778,14 @@ export function issueService(db: Db) {
               from ${issueCreateIdempotencyKeys}
               where ${issueCreateIdempotencyKeys.companyId} = ${companyId}
                 and ${issueCreateIdempotencyKeys.createdAt} < ${idempotencyKeyRetentionCutoff.toISOString()}::timestamptz
+                and not exists (
+                  select 1 from ${issues}
+                  where ${issues.id} = ${issueCreateIdempotencyKeys.issueId}
+                    and ${issues.companyId} = ${issueCreateIdempotencyKeys.companyId}
+                    and ${issues.untzrExecution} is not null
+                    and ${issues.originFingerprint} is not null
+                    and ${issueCreateIdempotencyKeys.idempotencyKey} ~ '^untzr:[a-f0-9]{64}$'
+                )
               order by ${issueCreateIdempotencyKeys.createdAt} asc, ${issueCreateIdempotencyKeys.id} asc
               limit ${ISSUE_CREATE_IDEMPOTENCY_KEY_CLEANUP_BATCH_SIZE}
             )
