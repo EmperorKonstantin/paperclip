@@ -50,11 +50,12 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
   assert.match(docker, /platform: linux\/amd64/);
   assert.match(docker, /platform: linux\/arm64/);
   assert.match(docker, /permissions:\n\s+contents: read\n\s+packages: write/);
-  assert.match(docker, /outputs: type=image,name=ghcr\.io\/\$\{\{ github\.repository \}\},push-by-digest=true,name-canonical=true,push=true/);
-  assert.match(docker, /cache-from: type=registry,ref=ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
-  assert.match(docker, /CACHE_REF: ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(docker, /run: printf "IMAGE_REPOSITORY=ghcr\.io\/%s\\n" "\$\{GITHUB_REPOSITORY,,\}" >> "\$GITHUB_ENV"/);
+  assert.match(docker, /outputs: type=image,name=\$\{\{ env\.IMAGE_REPOSITORY \}\},push-by-digest=true,name-canonical=true,push=true/);
+  assert.match(docker, /cache-from: \|\n[ ]+type=registry,ref=\$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(docker, /CACHE_REF: \$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
   assert.match(docker, /run: node scripts\/docker-cache-export-policy\.mjs/);
-  assert.match(docker, /cache-to: \$\{\{ steps\.cache-policy\.outputs\.cache_to \}\}/);
+  assert.match(docker, /cache-to: \$\{\{ github\.repository == 'EmperorKonstantin\/paperclip' && github\.ref == 'refs\/heads\/untzr' && format\('type=registry,ref=\{0\}:buildcache-untzr-\{1\},mode=max', env\.IMAGE_REPOSITORY, matrix\.arch\) \|\| steps\.cache-policy\.outputs\.cache_to \}\}/);
   assert.match(preview, /permissions:\n\s+contents: read\n\s+steps:/);
   assert.match(preview, /platforms: linux\/amd64\n\s+push: false/);
   assert.match(preview, /outputs: type=docker,dest=\$\{\{ runner\.temp \}\}\/preview-image\.tar/);
