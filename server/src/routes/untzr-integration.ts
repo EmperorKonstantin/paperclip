@@ -39,7 +39,7 @@ const launch = context.extend({
   predecessorIssueId: uuid.optional(),
   followUp: z.literal("true").optional(),
 }).refine(body => (body.taskBranch === undefined) === (body.startingCommit === undefined) &&
-    (!body.taskBranch || Boolean(body.repositoryId && body.workspaceId)) &&
+    (body.repositoryId === undefined) === (body.workspaceId === undefined) &&
     (!body.predecessorIssueId || Boolean(body.taskBranch)) && (!body.followUp || Boolean(body.predecessorIssueId)), {
   message: "Publisher launches require the approved repository, workspace, branch and starting commit. Follow-ups also require a predecessor.",
 });
@@ -229,7 +229,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     const scope = await resolveScope(body);
     // The trusted Untzr publisher attests the independently verified GitHub release.
     // A completed stage and its checkout SHA alone grant no cross-cycle authority.
-    const nextCycle = { taskBranch: body.nextTaskBranch, startingCommit: body.releasedCommit };
+    const nextCycle = { taskBranch: body.nextTaskBranch, startingCommit: body.releasedCommit, releasedIssueId: body.issueId };
     await db.transaction(async tx => {
       const [issue] = await tx.select({ status: issues.status, untzrExecution: issues.untzrExecution })
         .from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.projectId, scope.projectId),
@@ -244,15 +244,16 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
       }
       if (publication.nextCycle) {
         if (publication.nextCycle.taskBranch !== nextCycle.taskBranch ||
-            publication.nextCycle.startingCommit !== nextCycle.startingCommit)
+            publication.nextCycle.startingCommit !== nextCycle.startingCommit ||
+            (publication.nextCycle.releasedIssueId && publication.nextCycle.releasedIssueId !== body.issueId))
           throw conflict("This Untzr release already authorizes another follow-up");
-        return;
+        if (publication.nextCycle.releasedIssueId === body.issueId) return;
       }
       await tx.update(issues).set({
         untzrExecution: { ...parsed.data, publication: { ...publication, nextCycle } },
       }).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, body.issueId)));
     });
-    res.json({ issueId: body.issueId, ...nextCycle });
+    res.json({ issueId: body.issueId, taskBranch: nextCycle.taskBranch, startingCommit: nextCycle.startingCommit });
   });
 
   router.post("/launch", validate(launch), async (req, res) => {
@@ -278,13 +279,14 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     const prior = predecessor?.untzrExecution ? untzrExecutionSchema.parse(predecessor.untzrExecution) : null;
     const priorPublication = prior?.publication;
     const branchMatches = body.followUp
-      ? priorPublication?.nextCycle?.taskBranch === body.taskBranch &&
+      ? priorPublication?.nextCycle?.releasedIssueId === body.predecessorIssueId &&
+        priorPublication?.nextCycle?.taskBranch === body.taskBranch &&
         priorPublication?.nextCycle?.startingCommit === body.startingCommit &&
         priorPublication?.implementerAgentId === body.agentId
       : priorPublication?.taskBranch === body.taskBranch;
     if (body.predecessorIssueId && (predecessor?.status !== "done" || !prior?.publication ||
         prior.subject !== scope.subject || prior.userId !== scope.userId ||
-        prior.repositoryId !== scope.repositoryId || prior.repository !== scope.repository ||
+        prior.repositoryId !== scope.repositoryId || prior.repository !== scope.repository || prior.ref !== scope.ref ||
         prior.provider !== body.provider || prior.connectionId !== body.connectionId || prior.grantId !== body.grantId ||
         !branchMatches || !prior.stageAgents[body.agentId])) {
       throw forbidden("The stage does not match the approved Untzr predecessor and grant");
@@ -318,6 +320,8 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
     const handoffId = `untzr:${digest([scope.subject, scope.projectId, body.requestId])}`;
     const fingerprint = digest(body);
+    const { repositoryId: _repositoryId, workspaceId: _workspaceId, ...legacyBody } = body;
+    const legacyFingerprint = body.taskBranch ? digest(legacyBody) : undefined;
     const issue = await db.transaction(async tx => {
       let reused = false;
       const row = await issueService(db).create(companyId, {
@@ -327,10 +331,29 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
         workspaceSelection: { kind: "configured_source", projectWorkspaceId: scope.workspaceId, mode: "managed_isolated" },
         workspaceSelectionActor: { type: "board", source: "session", userId: scope.userId, isInstanceAdmin: false },
         idempotencyKey: handoffId, originFingerprint: fingerprint, onDeduplicated: () => { reused = true; },
+        assertCanCreateIssue: () => {
+          if (body.taskBranch && !body.repositoryId)
+            throw unprocessable("Publisher launches require the approved repository and workspace");
+        },
         assertCanReuseIssue: async item => {
-          if (item.originFingerprint !== fingerprint || !item.untzrExecution ||
-              item.untzrExecution.grantId !== body.grantId ||
-              item.untzrExecution.authorizationGeneration !== execution.authorizationGeneration) throw conflict("This Untzr request ID already identifies another handoff");
+          const pinned = untzrExecutionSchema.safeParse(item.untzrExecution);
+          if ((item.originFingerprint !== fingerprint && item.originFingerprint !== legacyFingerprint) ||
+              !pinned.success || item.companyId !== companyId || item.projectId !== scope.projectId ||
+              item.projectWorkspaceId !== scope.workspaceId || pinned.data.companyId !== companyId ||
+              pinned.data.projectId !== scope.projectId || pinned.data.workspaceId !== scope.workspaceId ||
+              pinned.data.subject !== scope.subject || pinned.data.userId !== scope.userId ||
+              pinned.data.repositoryId !== scope.repositoryId || pinned.data.repository !== scope.repository ||
+              pinned.data.ref !== scope.ref || pinned.data.provider !== body.provider ||
+              pinned.data.connectionId !== body.connectionId || pinned.data.grantId !== body.grantId ||
+              pinned.data.method !== execution.method ||
+              pinned.data.authorizationGeneration !== execution.authorizationGeneration ||
+              pinned.data.publication?.taskBranch !== execution.publication?.taskBranch ||
+              pinned.data.publication?.startingCommit !== execution.publication?.startingCommit ||
+              pinned.data.publication?.predecessorIssueId !== execution.publication?.predecessorIssueId ||
+              pinned.data.publication?.implementerAgentId !== execution.publication?.implementerAgentId ||
+              !pinned.data.stageAgents[body.agentId]) {
+            throw conflict("This Untzr request ID already identifies another handoff");
+          }
         },
       }, tx);
       if (!reused) await logActivity(tx as unknown as Db, { companyId, actorType: "user", actorId: scope.userId,

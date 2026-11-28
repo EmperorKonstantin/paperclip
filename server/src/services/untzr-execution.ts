@@ -39,7 +39,7 @@ export const untzrExecutionSchema = scopeSchema.omit({ agentIds: true }).extend(
   publication: untzrPublicationSchema.extend({
     predecessorIssueId: uuid.optional(),
     implementerAgentId: uuid.optional(),
-    nextCycle: untzrPublicationSchema.optional(),
+    nextCycle: untzrPublicationSchema.extend({ releasedIssueId: uuid.optional() }).optional(),
   }).optional(),
 }).strict();
 export type UntzrExecution = z.infer<typeof untzrExecutionSchema>;

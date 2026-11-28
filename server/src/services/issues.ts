@@ -2090,6 +2090,7 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   trustExplicitResponsibleUserId?: boolean;
   idempotencyKey?: string | null;
   allowDuplicate?: boolean;
+  assertCanCreateIssue?: () => void;
   assertCanReuseIssue?: (issue: typeof issues.$inferSelect) => Promise<void>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
@@ -10651,6 +10652,7 @@ export function issueService(db: Db) {
         trustExplicitResponsibleUserId,
         idempotencyKey: rawIdempotencyKey,
         allowDuplicate,
+        assertCanCreateIssue,
         assertCanReuseIssue,
         onDeduplicated,
         parentDepthPolicy = "flatten",
@@ -10843,6 +10845,7 @@ export function issueService(db: Db) {
           return withRelations;
         }
 
+        assertCanCreateIssue?.();
         if (issueData.status === "done" && requiredQualityReview(issueData.executionPolicy)) {
           throw unprocessable("A new task with required quality review cannot start completed", { code: "required_quality_review_incomplete" });
         }
@@ -11213,7 +11216,14 @@ export function issueService(db: Db) {
         const inheritedUntzr = untzrSources.length ? await tx.select({ execution: issues.untzrExecution })
           .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, untzrSources))) : [];
         const executionSources = [...inheritedUntzr.map(source => source.execution), issueData.untzrExecution]
-          .filter(execution => execution != null);
+          .filter(execution => execution != null)
+          .map(execution => {
+            // Release authority belongs to the individual issue that was published.
+            const publication = execution.publication;
+            if (!publication || typeof publication !== "object" || !("nextCycle" in publication)) return execution;
+            const { nextCycle: _nextCycle, ...stagePublication } = publication;
+            return { ...execution, publication: stagePublication };
+          });
         const [inheritedExecution] = executionSources;
         if (inheritedExecution && (executionSources.some(execution => !isDeepStrictEqual(execution, inheritedExecution)) ||
             issueData.projectId !== inheritedExecution.projectId || projectWorkspaceId !== inheritedExecution.workspaceId)) {

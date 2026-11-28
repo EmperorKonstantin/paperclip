@@ -214,6 +214,35 @@ describe("managed AI connections", () => {
       for (const root of roots) expect(root.status, String(root.body.error)).toBe(202);
       expect(roots.map(root => root.body.authorizationGeneration)).toEqual(grants.map(grant => grant.grantId));
       const rootId = roots[0].body.issueId;
+
+      const legacyRequestId = randomUUID();
+      const legacyFixture = await launch(0, { requestId: legacyRequestId }).expect(202);
+      const legacyBody = {
+        subject: users[0], companyId, projectId: project.id, provider: "anthropic",
+        connectionId: grants[0].connectionId, grantId: grants[0].grantId,
+        agentId: stages[0].id, requestId: legacyRequestId, title: "Scoped fixture", taskBranch, startingCommit,
+      };
+      await db.update(issues).set({
+        originFingerprint: createHash("sha256").update(JSON.stringify(legacyBody)).digest("hex"),
+      }).where(eq(issues.id, legacyFixture.body.issueId));
+      const legacyIds = { repositoryId: undefined, workspaceId: undefined };
+      await launch(0, { ...legacyIds, requestId: legacyRequestId }).expect(202).expect(legacyFixture.body);
+      await launch(0, { requestId: legacyRequestId }).expect(202).expect(legacyFixture.body);
+      await launch(0, { ...legacyIds, requestId: legacyRequestId, description: "Different request" }).expect(409);
+      await launch(0, { requestId: legacyRequestId, repositoryId: "999" }).expect(403);
+      await launch(0, { requestId: legacyRequestId, workspaceId: randomUUID() }).expect(403);
+      const [legacyRow] = await db.select().from(issues).where(eq(issues.id, legacyFixture.body.issueId));
+      await db.update(issues).set({
+        untzrExecution: { ...legacyRow.untzrExecution, repositoryId: "999" },
+      }).where(eq(issues.id, legacyFixture.body.issueId));
+      await launch(0, { ...legacyIds, requestId: legacyRequestId }).expect(409);
+      const wakeupsBeforeInvalid = wakeup.mock.calls.length;
+      const freshRequestId = randomUUID();
+      await launch(0, { ...legacyIds, requestId: freshRequestId }).expect(422);
+      await launch(0, { workspaceId: undefined, requestId: freshRequestId }).expect(400);
+      expect(wakeup).toHaveBeenCalledTimes(wakeupsBeforeInvalid);
+      await launch(0, { requestId: freshRequestId }).expect(202);
+
       const review = {
         predecessorIssueId: rootId, startingCommit: "b".repeat(40), agentId: stages[1].id, requestId: randomUUID(),
       };
@@ -247,6 +276,25 @@ describe("managed AI connections", () => {
       const confirmedRelease = await release(0).expect(200);
       await release(0).expect(200).expect(confirmedRelease.body);
       await release(0, "untzr/9876543210abcdef").expect(409);
+      const child = await issueService(db).create(companyId, {
+        parentId: accepted.body.issueId, projectId: project.id, projectWorkspaceId: workspace.id,
+        title: "Same-scope child", status: "done", createdByUserId: users[0],
+      });
+      expect(child.untzrExecution).toMatchObject({
+        ...grants[0], publication: { taskBranch, predecessorIssueId: rootId },
+      });
+      expect(child.untzrExecution?.publication).not.toHaveProperty("nextCycle");
+      await launch(0, { ...followUp, predecessorIssueId: child.id }).expect(403);
+
+      const legacyAttestation = { taskBranch: followUp.taskBranch, startingCommit: releasedCommit };
+      await db.update(issues).set({
+        untzrExecution: { ...saved.untzrExecution, publication: {
+          taskBranch, predecessorIssueId: rootId, startingCommit: review.startingCommit,
+          implementerAgentId: stages[0].id, nextCycle: legacyAttestation,
+        } },
+      }).where(eq(issues.id, accepted.body.issueId));
+      await launch(0, followUp).expect(403);
+      await release(0).expect(200).expect(confirmedRelease.body);
       await launch(0, { ...followUp, followUp: undefined }).expect(403);
       await launch(0, { ...followUp, taskBranch }).expect(403);
       await launch(0, { ...followUp, startingCommit: review.startingCommit }).expect(403);
