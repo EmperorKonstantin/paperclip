@@ -203,13 +203,9 @@ describe("issueThreadInteractionService", () => {
       updatedAt: new Date("2026-04-20T10:00:00.000Z"),
     };
 
-    let selectCallCount = 0;
-  let transactionDepth = 0;
     const db: any = {
-      select: vi.fn(() => {
-        selectCallCount += 1;
-        return createSelectChain(selectCallCount <= 2 ? [existingRow] : []);
-      }),
+      select: vi.fn(() => createSelectChain(table =>
+        getTableName(table as never) === "issue_thread_interactions" ? [existingRow] : [])),
       insert: vi.fn(),
       update: vi.fn(),
     };
