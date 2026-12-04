@@ -42,6 +42,7 @@ import { promptInjectionPreventionService } from "./prompt-injection-prevention.
 import { responsibilitySummaryModelGenerator } from "./responsibility-summary-generator.js";
 import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
+import { applyManagedCodexNetwork } from "./heartbeat/managed-codex-network.js";
 import { pendingCaseHandoffForRun, recordCaseHandoffExecutionReleased, recordLegacyCaseHandoffCleanupIntent, recordLegacyCaseHandoffCleanupVerified } from "./heartbeat/case-handoff-lifecycle.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
@@ -3640,6 +3641,14 @@ export function heartbeatService(
           issue: issueRef,
           target: executionTarget,
           workspaceId: persistedExecutionWorkspace?.id ?? null,
+        });
+        runtimeConfig = await applyManagedCodexNetwork({
+          setting: process.env.PAPERCLIP_MANAGED_CODEX_NETWORK,
+          adapterType: agent.adapterType,
+          targetKind: executionTarget?.kind,
+          runtimeKind: nativeRuntimeResolution.kind,
+          agentConfig: parseObject(agent.adapterConfig),
+          runtimeConfig,
         });
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"
           ? adapter.supportsInstructionsBundle === true
