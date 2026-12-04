@@ -133,3 +133,29 @@ This is a useful isolation boundary, but it is still Docker, not a full VM.
 - Any secrets you pass into the container are available to code you execute inside it.
 - Do not mount your host repo, host home, `.ssh`, or Docker socket unless you are intentionally weakening the boundary.
 - If you need a stronger boundary than this, use a disposable VM instead of Docker.
+
+## Managed outbound access for local Codex runs
+
+Set PAPERCLIP_MANAGED_CODEX_NETWORK=true on a controller dedicated to local
+Linux codex_local agents. Mount an administrator-owned requirements.toml file
+read-only at /etc/codex/requirements.toml. The controller verifies the mount
+and its policy before selecting the runtime. Managed runs use the installed
+/usr/local/bin/codex CLI with sandboxing enabled. They reject alternate
+executables, raw CLI arguments, and agent-provided launch environment overrides.
+Use the setting only with a validated Codex build that supports the managed
+network proxy.
+
+Restrict the administrator policy to sandboxed modes, approval policy never,
+and cached or disabled web search. Enable experimental_network, require
+managed_allowed_domains_only, and supply exact approved DNS names. Set
+allow_upstream_proxy, allow_local_binding, enable_socks5, enable_socks5_udp,
+dangerously_allow_non_loopback_proxy, and dangerously_allow_all_unix_sockets
+to false. Reserve a narrow list for required Git, registry, and approved
+service destinations. [OpenAI managed Codex network policy](https://developers.openai.com/blog/securing-persistent-agents-like-openclaw-at-openai)
+
+Check approved checkout, test, and publication paths in a disposable workspace
+before enabling the setting for a controller. Verify that sandbox commands
+cannot reach unlisted destinations or local services. Host-side inference, MCP
+and other tool connections need their own grants and network policies. Use a
+separate controller or execution environment for runtimes that require a
+different policy.
