@@ -6,6 +6,7 @@ import { z } from "zod";
 import { forbidden } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { githubAppProjectBinding } from "./github-app-credentials.js";
+import { requestUntzrAssignmentScope, untzrAssignmentBroker } from "./github-checkout-broker.js";
 import { assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 
@@ -30,7 +31,8 @@ export const untzrPublicationSchema = z.object({
 }).strict();
 
 export const untzrExecutionSchema = scopeSchema.omit({ agentIds: true }).extend({
-  stageAgents: z.record(uuid, z.object({ adapter: z.literal("paperclip_runner"), harness: z.enum(["codex_local", "claude_local"]) }).strict()),
+  stageAgents: z.record(uuid, z.object({ adapter: z.enum(["paperclip_runner", "codex_local"]),
+    harness: z.enum(["codex_local", "claude_local"]) }).strict()),
   provider: untzrProviderSchema,
   method: z.enum(["api_key", "subscription"]),
   connectionId: uuid,
@@ -55,9 +57,25 @@ export async function resolveUntzrScope(db: Db, subject: string, companyId: stri
   const scopes = raw ? z.array(scopeSchema).parse(JSON.parse(raw)) : [];
   const matches = scopes.filter(scope => scope.subject === subject &&
     scope.companyId === companyId && scope.projectId === projectId);
-  const [scope] = matches;
-  if (!scope || matches.length !== 1 || scopes.some(other =>
-    other.companyId === companyId && (other.subject === subject) !== (other.userId === scope.userId))) {
+  let scope: z.infer<typeof scopeSchema> | undefined = matches[0];
+  const binding = githubAppProjectBinding(companyId, projectId, env);
+  const staticallyConfigured = scopes.some(other => other.companyId === companyId && other.projectId === projectId);
+  if (!scope && !staticallyConfigured && !binding && env.PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS === "enabled") {
+    const requested = { subject, companyId, projectId };
+    try {
+      const result = scopeSchema.safeParse(await requestUntzrAssignmentScope(untzrAssignmentBroker(env), requested));
+      if (result.success && result.data.subject === subject && result.data.companyId === companyId &&
+          result.data.projectId === projectId) scope = result.data;
+    } catch {
+      throw forbidden("Untzr did not confirm this assignment scope");
+    }
+  }
+  if (!scope || matches.length > 1) {
+    throw forbidden("Untzr needs a verified personal mapping for this project");
+  }
+  const userId = scope.userId;
+  if (scopes.some(other => other.companyId === companyId &&
+      (other.subject === subject) !== (other.userId === userId))) {
     throw forbidden("Untzr needs a verified personal mapping for this project");
   }
 
@@ -73,11 +91,10 @@ export async function resolveUntzrScope(db: Db, subject: string, companyId: stri
     .innerJoin(projects, and(eq(projects.id, projectWorkspaces.projectId), eq(projects.companyId, companyId)))
     .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId),
       eq(projectWorkspaces.id, scope.workspaceId)));
-  const binding = githubAppProjectBinding(companyId, projectId, env);
   const source = workspace?.source;
   if (!source?.repoUrl || workspace.project.archivedAt || workspace.project.visibility !== "private" ||
-      binding?.workspaceId !== scope.workspaceId || binding.repositoryId !== scope.repositoryId ||
-      !scope.agentIds.every(id => binding.agentIds.includes(id)) ||
+      (staticallyConfigured && (!binding || binding.workspaceId !== scope.workspaceId || binding.repositoryId !== scope.repositoryId ||
+        !scope.agentIds.every(id => binding.agentIds.includes(id)))) ||
       (source.metadata?.githubRepositoryId ?? source.metadata?.untzrRepository) !== scope.repositoryId ||
       normalizeProjectRepositoryUrl(source.repoUrl).fullName.toLowerCase() !== scope.repository ||
       (source.repoRef ?? source.defaultRef) !== scope.ref) {
@@ -88,6 +105,11 @@ export async function resolveUntzrScope(db: Db, subject: string, companyId: stri
 
 export function untzrAiBinding(execution: UntzrExecution): AiConnectionBinding {
   return { mode: "responsible_user", provider: execution.provider, method: execution.method };
+}
+
+export function supportsUntzrAssignmentAdapter(adapter: string, deferredSubscription: boolean, env = process.env) {
+  return adapter === "paperclip_runner" || (adapter === "codex_local" && deferredSubscription &&
+    env.PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS === "enabled");
 }
 
 export async function assertUntzrExecution(db: Db, execution: UntzrExecution, input: {
@@ -107,6 +129,7 @@ export async function assertUntzrExecution(db: Db, execution: UntzrExecution, in
   if (scope.userId !== execution.userId || scope.workspaceId !== execution.workspaceId ||
       scope.repository !== execution.repository || scope.repositoryId !== execution.repositoryId || scope.ref !== execution.ref ||
       !scope.agentIds.includes(input.agentId) || !stage || stage.adapter !== input.adapter ||
+      !supportsUntzrAssignmentAdapter(stage.adapter, execution.provider === "openai" && execution.method === "subscription", env) ||
       stage.harness !== agentHarnessType(input.adapter, input.config) ||
       stage.harness !== (execution.provider === "openai" ? "codex_local" : "claude_local") ||
       input.config.homeMode === "preconfigured" ||
