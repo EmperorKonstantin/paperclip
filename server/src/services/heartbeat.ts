@@ -43,6 +43,7 @@ import { responsibilitySummaryModelGenerator } from "./responsibility-summary-ge
 import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
 import { applyManagedCodexNetwork } from "./heartbeat/managed-codex-network.js";
+import { readUntzrIssueExecution } from "./untzr-execution.js";
 import { pendingCaseHandoffForRun, recordCaseHandoffExecutionReleased, recordLegacyCaseHandoffCleanupIntent, recordLegacyCaseHandoffCleanupVerified } from "./heartbeat/case-handoff-lifecycle.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
@@ -3642,8 +3643,11 @@ export function heartbeatService(
           target: executionTarget,
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
+        const protectedUntzrCodex = agent.adapterType === "codex_local" && issueId
+          ? (await readUntzrIssueExecution(db, agent.companyId, issueId))?.execution.stageAgents[agent.id]?.adapter === "codex_local"
+          : false;
         runtimeConfig = await applyManagedCodexNetwork({
-          setting: process.env.PAPERCLIP_MANAGED_CODEX_NETWORK,
+          setting: protectedUntzrCodex ? "true" : process.env.PAPERCLIP_MANAGED_CODEX_NETWORK,
           adapterType: agent.adapterType,
           targetKind: executionTarget?.kind,
           runtimeKind: nativeRuntimeResolution.kind,

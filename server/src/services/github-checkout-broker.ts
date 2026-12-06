@@ -16,6 +16,37 @@ type BrokerOptions = {
   timeoutMs?: number;
 };
 
+export function untzrAssignmentBroker(env = process.env): BrokerOptions {
+  return {
+    endpoint: env.PAPERCLIP_UNTZR_ASSIGNMENT_CREDENTIAL_URL ?? env.PAPERCLIP_GITHUB_APP_CREDENTIAL_URL ?? "",
+    serviceToken: env.PAPERCLIP_UNTZR_ASSIGNMENT_SERVICE_TOKEN ?? env.PAPERCLIP_GITHUB_APP_SERVICE_TOKEN ?? "",
+  };
+}
+
+export async function requestUntzrAssignmentScope(
+  options: BrokerOptions,
+  request: { subject: string; companyId: string; projectId: string },
+): Promise<unknown> {
+  // Same origin and service identity as the repository credential broker.
+  const endpoint = new URL("./assignment-scope", brokerEndpoint(options));
+  const response = await fetch(endpoint, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(options.timeoutMs ?? 5000),
+    headers: {
+      accept: "application/json",
+      authorization: `Bearer ${options.serviceToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(request),
+  });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new GitHubCheckoutBrokerError("denied", response.status);
+  }
+  return readCredentialResponse(response);
+}
+
 const MAX_RESPONSE_BYTES = 8192;
 const MAX_TOKEN_LIFETIME_MS = 61 * 60 * 1000;
 
@@ -55,8 +86,7 @@ async function readCredentialResponse(response: Response): Promise<unknown> {
   }
 }
 
-/** Obtain a repository-scoped token after the caller authorizes a workspace or active run. */
-export async function requestGitHubInstallationCredential(options: BrokerOptions, request: GitHubInstallationScope): Promise<string> {
+function brokerEndpoint(options: BrokerOptions): URL {
   let endpoint: URL;
   try {
     endpoint = new URL(options.endpoint);
@@ -69,7 +99,12 @@ export async function requestGitHubInstallationCredential(options: BrokerOptions
     || !/^[A-Za-z0-9._~-]{32,1024}$/.test(options.serviceToken)) {
     throw new GitHubCheckoutBrokerError("invalid_configuration");
   }
+  return endpoint;
+}
 
+/** Obtain a repository-scoped token after the caller authorizes a workspace or active run. */
+export async function requestGitHubInstallationCredential(options: BrokerOptions, request: GitHubInstallationScope): Promise<string> {
+  const endpoint = brokerEndpoint(options);
   // The active-run broker rechecks assignment authorization around issuance.
   // Leave time for those checks while keeping the Git helper's 10-second deadline.
   const timeoutMs = options.timeoutMs ?? (request.operation === "write" ? 8000 : 5000);

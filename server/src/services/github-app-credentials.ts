@@ -2,7 +2,7 @@ import { agents, issues, projects, projectWorkspaces, type Db } from "@paperclip
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { forbidden } from "../errors.js";
-import { requestGitHubInstallationCredential, type GitHubInstallationScope } from "./github-checkout-broker.js";
+import { requestGitHubInstallationCredential, untzrAssignmentBroker, type GitHubInstallationScope } from "./github-checkout-broker.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
 import { assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
@@ -66,9 +66,8 @@ export async function githubAppTaskCheckout(db: Db, companyId: string, issueId: 
   }
   if (!issue?.projectId) return undefined;
   const binding = githubAppProjectBinding(companyId, issue.projectId, env);
-  if (!binding && issue.untzrExecution) throw forbidden("The Untzr GitHub binding is unavailable");
-  if (!binding) return undefined;
-  if (!agentId || agentId !== issue.assigneeAgentId || !binding.agentIds.includes(agentId)
+  if (!binding && !issue.untzrExecution) return undefined;
+  if (!agentId || agentId !== issue.assigneeAgentId || (binding && !binding.agentIds.includes(agentId))
     || isLowTrustQuarantined(issue.sourceTrust)) throw forbidden("GitHub App credentials require the assigned agent");
   const [agent] = await db.select({ companyId: agents.companyId, permissions: agents.permissions,
     adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
@@ -90,7 +89,18 @@ export async function githubAppTaskCheckout(db: Db, companyId: string, issueId: 
       companyId, projectId: issue.projectId, workspaceId: issue.projectWorkspaceId,
       agentId, adapter: agent.adapterType, config: agent.adapterConfig,
     }, env);
+    if (!binding) {
+      await assertTaskWorkspaceExecutionAccess(db, {
+        type: "agent", source: "agent_key", companyId, agentId,
+      }, companyId, { issueId, workspaceId: issue.executionWorkspaceId, projectWorkspaceId: execution.workspaceId });
+      return requestGitHubInstallationCredential(untzrAssignmentBroker(env), {
+        operation: "checkout", companyId, projectId: execution.projectId, workspaceId: execution.workspaceId,
+        repositoryId: execution.repositoryId, repository: normalizeProjectRepositoryUrl(remoteUrl).fullName,
+        agentId, issueId,
+      });
+    }
   }
+  if (!binding) throw forbidden("The Untzr GitHub binding is unavailable");
   await assertTaskWorkspaceExecutionAccess(db, {
     type: "agent", source: "agent_key", companyId, agentId,
   }, companyId, { issueId, workspaceId: issue.executionWorkspaceId, projectWorkspaceId: binding.workspaceId });

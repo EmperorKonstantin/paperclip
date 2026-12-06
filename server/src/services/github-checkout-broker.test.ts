@@ -1,7 +1,7 @@
 import { createServer, type RequestListener } from "node:http";
 import { once } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import { requestGitHubInstallationCredential } from "./github-checkout-broker.js";
+import { requestGitHubInstallationCredential, requestUntzrAssignmentScope } from "./github-checkout-broker.js";
 
 const scope = { operation: "checkout" as const, companyId: "company", projectId: "project", workspaceId: "workspace", repositoryId: "1234", repository: "example/repo" };
 const serviceToken = "local-test-service-token-at-least-32";
@@ -27,6 +27,23 @@ async function withBroker(listener: RequestListener, run: (endpoint: string) => 
 }
 
 describe("GitHub checkout credential broker", () => {
+  it("requests the exact private assignment scope from the authenticated broker", async () => {
+    const request = { subject: "owner", companyId: "company", projectId: "project" };
+    const receipt = { ...request, agentIds: ["assigned-agent"], workspaceId: "workspace" };
+    await withBroker(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      if (req.method !== "POST" || req.url !== "/assignment-scope" || req.headers.authorization !== `Bearer ${serviceToken}` ||
+          JSON.stringify(JSON.parse(Buffer.concat(chunks).toString())) !== JSON.stringify(request)) {
+        res.writeHead(403).end();
+        return;
+      }
+      res.end(JSON.stringify(receipt));
+    }, async (endpoint) => {
+      await expect(requestUntzrAssignmentScope({ endpoint, serviceToken }, request)).resolves.toEqual(receipt);
+    });
+  });
+
   it("sends an authenticated checkout request and accepts a matching short-lived token", async () => {
     await withBroker(async (req, res) => {
       const chunks: Buffer[] = [];
