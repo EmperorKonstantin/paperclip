@@ -68,19 +68,19 @@ test("canary reuse gates both native builds and still runs convergent promotion"
   assert.match(reuse, /node scripts\/reuse-canary-image.mjs/);
   const build = workflow.split("  build-and-push:\n")[1].split("  merge-and-push:\n")[0];
   const dependencies = build.match(/^    needs: \[([^\]]+)\]/m)[1].split(", ").sort();
-  for (const dependency of ["reuse_canary_image", "runner_image", "cached_macos_runner_runtime", "macos_runner_runtime"]) assert.ok(dependencies.includes(dependency));
+  assert.deepEqual(dependencies, ["macos_runner_runtime", "reuse_canary_image", "runner_image"]);
   assert.match(build, /!cancelled\(\).*result == 'skipped'.*result == 'success'.*outputs.reused == 'false'/);
   const expression = build.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
-  for (const [mac, reuse, reused, expected, artifactName = ""] of [
+  for (const [mac, reuse, reused, expected, repository = "paperclipai/paperclip"] of [
     ["success", "skipped", undefined, true], ["success", "success", "false", true],
     ["success", "success", "true", false], ["success", "failure", undefined, false],
     ["failure", "skipped", undefined, false], ["cancelled", "success", "false", false],
     ["skipped", "skipped", undefined, false],
-    ["skipped", "skipped", undefined, true, "verified-runtime"],
-    ["skipped", "success", "true", false, "verified-runtime"],
+    ["skipped", "skipped", undefined, true, "EmperorKonstantin/paperclip"],
+    ["skipped", "success", "true", false, "EmperorKonstantin/paperclip"],
+    ["skipped", "failure", undefined, false, "EmperorKonstantin/paperclip"],
   ]) {
-    assert.equal(runInNewContext(expression, { cancelled: () => false, needs: {
-      cached_macos_runner_runtime: { result: "success", outputs: { artifact_name: artifactName } },
+    assert.equal(runInNewContext(expression, { cancelled: () => false, github: { repository }, needs: {
       macos_runner_runtime: { result: mac }, reuse_canary_image: { result: reuse, outputs: { reused } },
     } }), expected);
   }
