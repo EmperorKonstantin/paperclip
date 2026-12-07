@@ -74,18 +74,30 @@ workspace preparation and worktree refresh. A scoped checkout refusal stops
 the fetch. The trusted Untzr publisher holds the write credentials and
 derives the destination from its persisted assignment.
 
-During the source run, upload the source changes as an issue attachment of
-at most 1 MiB. Save an `untzr-source` issue document with a Markdown body
-containing a single JSON object with `attachmentId`, `startingCommit` (a
-40-character lowercase Git SHA), and `sha256` (the lowercase digest of the
-attachment bytes). Use the same signed run bearer for both the attachment
-upload and the document write. Paperclip records the authenticated write
-method for both records. Retain the returned `latestRevisionId` as the
-publication receipt.
+During the assigned implementation, save the binary full-index Git diff
+from the approved starting commit as a checkout-relative file of at most
+1 MiB. Call `submit_untzr_source` through the signed project tool bridge
+with that relative path. Paperclip records the exact bytes and the signed
+`untzr-source` revision and returns its `revisionId`, `attachmentId`,
+`startingCommit`, `sha256`, and `runId`. Repeating the same submission
+within the active run returns the existing receipt.
+
+A run that completed the implementation can call `finish_untzr_implementation`
+with the receipt's `revisionId` and `sha256`. Paperclip verifies that the
+current assignment and latest signed receipt, including its attachment, all
+belong to the calling run. Untzr still requires the run to succeed and verifies
+the publication and downstream gates independently.
+
+A follow-on review, QA, or correction can use `record_untzr_stage_result`
+with a `verdict` and `summary`. The bridge derives the exact commit from the
+current authorization and records the run as the author. Independent review
+stages finish through that operation. Corrections record their evidence and
+then finish with the signed source receipt.
 
 After that run succeeds, call `POST /api/private/untzr/source` with the usual
-subject and project context plus `issueId`, `runId`, `revisionId`, and the
-expected `startingCommit` from Untzr's trusted assignment. Paperclip checks the
+subject and project context plus `issueId`, `runId`, `revisionId` and the
+`startingCommit`, `taskBranch` and `executionWorkspaceId` from Untzr's
+trusted assignment. Paperclip checks the
 live user, grant, agent and repository scope, the revision's authenticated
 run attribution, and the attachment's matching run, agent, issue, company,
 size and SHA-256. The response

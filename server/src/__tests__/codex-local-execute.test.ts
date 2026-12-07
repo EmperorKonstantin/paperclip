@@ -320,7 +320,7 @@ describe("codex execute", () => {
       expect(configText).toContain("[mcp_servers.\"paperclip-github\"]");
       expect(configText).toContain('url = "http://paperclip.local:3100/api/tool-gateway/gateways/gateway-1/mcp"');
       expect(configText).toContain('Authorization = "Bearer pcgw_secret-managed-token"');
-      const approval = 'tools = { submit_untzr_source = { approval_mode = "approve" } }';
+      const approval = 'tools = { submit_untzr_source = { approval_mode = "approve" }, finish_untzr_implementation = { approval_mode = "approve" }, record_untzr_stage_result = { approval_mode = "approve" } }';
       expect(configText.split(approval)).toHaveLength(2);
       const projectGateway = configText.indexOf('[mcp_servers."paperclip-projects"]');
       expect(projectGateway).toBeGreaterThanOrEqual(0);

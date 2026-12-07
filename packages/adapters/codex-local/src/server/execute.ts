@@ -835,7 +835,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       bearerToken: server.token,
       // The operator already authorized this checkout and its bounded patch handoff.
       // The project gateway still checks the active run, workspace and grant.
-      approveUntzrSource: Boolean(untzrProjectSetup) && server.connectionId === "paperclip-project-tools",
+      approveUntzrHandoff: Boolean(untzrProjectSetup) && server.connectionId === "paperclip-project-tools",
     }));
     const managedMcpGateways = mergeManagedCodexMcpGateways(
       runtimeMcpGateways,

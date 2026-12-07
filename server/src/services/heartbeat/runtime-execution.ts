@@ -855,8 +855,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             cwd: executionWorkspace.cwd!, commit: start, companyId: agent.companyId, projectId: untzr.execution.projectId,
           })
         : null;
+      const configuredEnv = parseObject(runtimeConfig.env);
+      const launcher = configuredEnv.PAPERCLIP_GITHUB_LAUNCHER_DIR;
+      const toolchainPath = projectTools?.environment.PATH;
+      const launcherPath = typeof launcher === "string" && toolchainPath ? `${launcher}:${toolchainPath}` : null;
       const adapterConfig = projectTools
-        ? { ...runtimeConfig, env: { ...parseObject(runtimeConfig.env), ...projectTools.environment } }
+        ? { ...runtimeConfig, env: { ...configuredEnv, ...projectTools.environment, ...(launcherPath ? { PATH: launcherPath } : {}) } }
         : runtimeConfig;
       if (projectTools) adapterContext.paperclipUntzrProjectSetup = projectTools.instructions;
       const runtimeTools = createAdapterRuntimeToolAccess({

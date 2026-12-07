@@ -1871,7 +1871,11 @@ export async function prepareGitHubOperationLaunchers(input: {
   const clearEmptyGitIdentity = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"]
     .map((key) => `if [ -z "\${${key}-}" ]; then unset ${key}; fi\n`)
     .join("");
-  const profile = `export PATH=${shellQuote(managedPath)}\n${clearEmptyGitIdentity}`;
+  // Project toolchains are resolved after the authorized checkout is ready,
+  // which can be later than this launcher is staged. Keep git and gh first.
+  const projectPath = `${shellQuote(`${directory}:`)}"$PAPERCLIP_UNTZR_TOOLCHAIN_PATH"${shellQuote(basePath ? `:${basePath}` : "")}`;
+  const profile = `export PATH=${shellQuote(managedPath)}\n` +
+    `if [ -n "\${PAPERCLIP_UNTZR_TOOLCHAIN_PATH-}" ]; then export PATH=${projectPath}; fi\n${clearEmptyGitIdentity}`;
   const files: Record<string, string> = Object.fromEntries([
     // Remote launchers live beneath the checkout. Pin their own package scope
     // so an enclosing project's "type": "module" cannot reinterpret require().

@@ -7,7 +7,8 @@ import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 import { workspaceCommandSandboxAvailable } from "../services/native-runtime/runner-bridge-tools.js";
-import { runUntzrLocalCheck, submitUntzrSource, UNTZR_SOURCE_TOOL, untzrLocalCheckToolDefinition, untzrSourceToolDefinition } from "../services/untzr-source-handoff.js";
+import { finishUntzrImplementation, recordUntzrStageResult, runUntzrLocalCheck, submitUntzrSource, UNTZR_FINISH_TOOL, UNTZR_SOURCE_TOOL, UNTZR_STAGE_TOOL, untzrFinishToolDefinition, untzrLocalCheckToolDefinition, untzrSourceToolDefinition, untzrStageToolDefinition } from "../services/untzr-source-handoff.js";
+import { untzrExecutionSchema } from "../services/untzr-execution.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db, storage?: StorageService) {
@@ -19,23 +20,31 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const send = (result: unknown) => res.json({ jsonrpc: "2.0", id, result });
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
-    const sourceAvailable = Boolean(context.issue.untzrExecution && context.issue.workMode === "standard");
+    const execution = untzrExecutionSchema.safeParse(context.issue.untzrExecution);
+    const publication = execution.success && context.issue.workMode === "standard" ? execution.data.publication : undefined;
+    const stageAvailable = Boolean(publication?.predecessorIssueId && publication.implementerAgentId);
+    const sourceAvailable = Boolean(publication && (!stageAvailable || publication.implementerAgentId === context.run.agentId));
     const definitions = [
       ...projectToolDefinitions(context.issue.workMode, true),
-      ...(sourceAvailable ? [untzrSourceToolDefinition] : []),
-      ...(sourceAvailable && workspaceCommandSandboxAvailable() ? [untzrLocalCheckToolDefinition] : []),
+      ...(sourceAvailable ? [untzrSourceToolDefinition, untzrFinishToolDefinition] : []),
+      ...(stageAvailable ? [untzrStageToolDefinition] : []),
+      ...(publication && workspaceCommandSandboxAvailable() ? [untzrLocalCheckToolDefinition] : []),
     ];
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
-      if (params.name === UNTZR_SOURCE_TOOL || params.name === untzrLocalCheckToolDefinition.name) {
+      if ([UNTZR_SOURCE_TOOL, UNTZR_FINISH_TOOL, UNTZR_STAGE_TOOL, untzrLocalCheckToolDefinition.name].includes(params.name)) {
         const binding = {
           companyId: context.run.companyId, issueId: context.issue.id, agentId: context.run.agentId, runId: context.run.id,
         };
         const result = params.name === UNTZR_SOURCE_TOOL
           ? await submitUntzrSource(db, binding, params.arguments, storage)
-          : await runUntzrLocalCheck(db, binding, params.arguments);
+          : params.name === UNTZR_FINISH_TOOL
+            ? await finishUntzrImplementation(db, binding, params.arguments)
+            : params.name === UNTZR_STAGE_TOOL
+              ? await recordUntzrStageResult(db, binding, params.arguments)
+              : await runUntzrLocalCheck(db, binding, params.arguments);
         return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
       }
       const apiUrl = process.env.PAPERCLIP_API_URL;

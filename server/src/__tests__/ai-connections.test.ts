@@ -554,10 +554,42 @@ describe("managed AI connections", () => {
       for (const invalid of ["../source.patch", "large.patch"]) {
         expect((await retryHandoff(invalid).expect(200)).body.result.isError).toBe(true);
       }
+      const finish = (revisionId: string, sha256: string) => request(uploads).post("/mcp/project-tools")
+        .set("Authorization", "Bearer " + signed(retryRun.id))
+        .send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "finish_untzr_implementation", arguments: { revisionId, sha256 } } });
+      expect((await finish(attributed, sha256).expect(200)).body.result.isError).toBe(true);
       const submission = (await retryHandoff("source.patch").expect(200)).body.result.structuredContent;
       expect(submission).toMatchObject({ runId: retryRun.id, sha256: createHash("sha256").update(patchBytes).digest("hex"), startingCommit });
       expect((await retryHandoff("source.patch").expect(200)).body.result.structuredContent).toEqual(submission);
+      expect((await finish(submission.revisionId, "a".repeat(64)).expect(200)).body.result.isError).toBe(true);
+      const finished = (await finish(submission.revisionId, submission.sha256).expect(200)).body.result;
+      expect(finished.isError, finished.content?.[0]?.text).not.toBe(true);
+      expect(finished.structuredContent)
+        .toMatchObject({ issueId: issue.id, runId: retryRun.id, status: "done", sha256: submission.sha256 });
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, retryRun.id));
+      const [review] = await db.insert(issues).values({
+        companyId, projectId: project.id, projectWorkspaceId: workspace.id, title: "Independent review",
+        status: "in_progress", assigneeAgentId: other.id, executionWorkspaceId: executionWorkspace.id,
+        untzrExecution: {
+          ...scope, ...grant, provider: "anthropic", method: "api_key",
+          stageAgents: { [other.id]: { adapter: "paperclip_runner", harness: "claude_local" } },
+          publication: { taskBranch: "untzr/0123456789abcdef", startingCommit, predecessorIssueId: issue.id, implementerAgentId: approved.id },
+        },
+      }).returning();
+      const [reviewRun] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: other.id, issueId: review.id, scopeKind: "issue", status: "running", responsibleUserId: userId,
+        contextSnapshot: { issueId: review.id, executionWorkspaceId: executionWorkspace.id },
+      }).returning();
+      await db.update(issues).set({ executionRunId: reviewRun.id }).where(eq(issues.id, review.id));
+      const reviewToken = createLocalAgentJwt(other.id, companyId, "paperclip_runner", reviewRun.id, userId)!;
+      const verdict = (await request(uploads).post("/mcp/project-tools").set("Authorization", "Bearer " + reviewToken)
+        .send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "record_untzr_stage_result",
+          arguments: { verdict: "pass", summary: "Verified the independently assigned checkout." } } }).expect(200)).body.result;
+      expect(verdict.isError, verdict.content?.[0]?.text).not.toBe(true);
+      expect(verdict.structuredContent).toMatchObject({ issueId: review.id, runId: reviewRun.id, sha: startingCommit, status: "done" });
+      const evidence = await documentService(db).getIssueDocumentRevision(review.id, "untzr-evidence", verdict.structuredContent.revisionId);
+      expect(evidence).toMatchObject({ createdByAgentId: other.id, createdByRunId: reviewRun.id, isLatest: true });
+      expect(JSON.parse(evidence!.body)).toMatchObject({ sha: startingCommit, verdict: "pass" });
       const integrationKey = "fixture-untzr-integration-key-123456";
       const previousIntegrationKey = process.env.PAPERCLIP_UNTZR_INTEGRATION_KEY_SHA256;
       vi.stubEnv("PAPERCLIP_UNTZR_INTEGRATION_KEY_SHA256", createHash("sha256").update(integrationKey).digest("hex"));
