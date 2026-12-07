@@ -43,7 +43,7 @@ export function discoverUntzrRuntimePins(files: Record<string, string>) {
 
 export async function prepareUntzrProjectToolchains(input: {
   cwd: string; commit: string; companyId: string; projectId: string; signal?: AbortSignal;
-}): Promise<{ environment: Record<string, string>; instructions: string }> {
+}): Promise<{ environment: Record<string, string>; instructions: string; readOnlyRoot: string }> {
   if (!/^[a-f0-9]{40}$/.test(input.commit) || !isAbsolute(input.cwd)) {
     throw new Error("Project setup requires the pinned commit and assigned local checkout.");
   }
@@ -96,9 +96,10 @@ export async function prepareUntzrProjectToolchains(input: {
     ...tools.map(tool => "Prepared runtime " + tool + "."),
     ...installCommands.slice(0, 12),
     "Perform dependency and build commands in the assigned sandbox using committed lockfiles. Keep .untzr-cache out of the source patch. Inspect the repository for additional stack-specific setup and report an unavailable prerequisite with its failing command.",
+    "Tests that start a local web server can use the Paperclip projects run_untzr_local_check tool with the project's test program and separate arguments. It gives the test private loopback after you install locked dependencies and any browsers.",
     "For an Untzr patch deliverable, save a binary full-index Git diff from the approved start inside the checkout and call the Paperclip projects submit_untzr_source tool with its relative path. Use its receipt before completing the issue.",
   ].join(" ");
-  if (!tools.length) return { environment: directories, instructions };
+  if (!tools.length) return { environment: directories, instructions, readOnlyRoot: root };
   const env = {
     ...directories, CARGO_HOME: installerCargo, HOME: root, PATH: systemPath, LANG: "C.UTF-8",
     MISE_NO_CONFIG: "1", MISE_DATA_DIR: join(root, "mise"), MISE_CACHE_DIR: join(root, "downloads"),
@@ -144,5 +145,5 @@ export async function prepareUntzrProjectToolchains(input: {
   }
   const projected = z.object({ PATH: z.string().min(1) }).parse(JSON.parse((await mise(["env", "--json", ...tools])).stdout));
   return { environment: { ...directories, ...(rustVersion ? { RUSTUP_TOOLCHAIN: rustVersion } : {}),
-    PATH: [join(directories.GEM_HOME, "bin"), projected.PATH].join(":") }, instructions };
+    PATH: [join(directories.GEM_HOME, "bin"), projected.PATH].join(":") }, instructions, readOnlyRoot: root };
 }

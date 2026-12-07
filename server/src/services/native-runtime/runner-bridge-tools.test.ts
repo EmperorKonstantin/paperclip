@@ -11,6 +11,28 @@ afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, {
 const root = async () => { const directory = await mkdtemp(join(tmpdir(), "dot-bridge-")); roots.push(directory); return directory; };
 const authorize = async () => {};
 describe("Runner workspace bridge", () => {
+  it.skipIf(!workspaceCommandSandboxAvailable())("gives an isolated test private loopback and a read-only runtime", async () => {
+    const checkout = await root(), runtime = await root(), privateHost = await root();
+    await writeFile(join(runtime, "runtime-marker"), "runtime");
+    await writeFile(join(privateHost, "private-marker"), "private");
+    const result = await executeWorkspaceTool(checkout, "workspace_run", {
+      program: "python3",
+      args: ["-c", [
+        "import os, socket, pathlib",
+        "listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen()",
+        "client = socket.create_connection(listener.getsockname()); conn, address = listener.accept()",
+        "assert pathlib.Path(os.environ['RUNTIME_MARKER']).read_text() == 'runtime'",
+        "assert not pathlib.Path(os.environ['PRIVATE_MARKER']).exists()",
+        "assert not os.access(os.environ['RUNTIME_MARKER'], os.W_OK)",
+        "print('private loopback ok')",
+      ].join("\n")],
+      timeoutMs: 6000,
+    }, authorize, { readOnlyRoot: runtime, environment: {
+      RUNTIME_MARKER: join(runtime, "runtime-marker"), PRIVATE_MARKER: join(privateHost, "private-marker"),
+    } });
+    expect(result).toMatchObject({ exitCode: 0, output: "private loopback ok\n" });
+  });
+
   it("guards new writes, existing content, traversal and symlinks", async () => {
     const directory = await root(), outside = await root();
     const result = await executeWorkspaceTool(directory, "workspace_write", { path: "hello.txt", text: "hello 🌍", expectedSha256: null }, authorize) as any;

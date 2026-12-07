@@ -149,7 +149,10 @@ export async function settleRunnerBridgeRead(read: () => Promise<unknown>) {
   }
 }
 const workspaceLanes = new Map<string, Promise<void>>();
-export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
+type WorkspaceCommandRuntime = { environment: Record<string, string>; readOnlyRoot: string };
+
+export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>,
+  runtime?: WorkspaceCommandRuntime) {
   // One local controller owns admitted tools. Serialize each canonical workspace
   // across calls and agents, including commands, so hash checks and writes form
   // one critical section. Authority is rechecked after waiting for the lane.
@@ -158,10 +161,11 @@ export async function executeWorkspaceTool(root: string, name: string, raw: unkn
   const lane = new Promise<void>(resolve => { release = resolve; });
   workspaceLanes.set(key, lane);
   await previous;
-  try { return await executeWorkspaceToolInLane(key, name, raw, authorize); }
+  try { return await executeWorkspaceToolInLane(key, name, raw, authorize, runtime); }
   finally { release(); if (workspaceLanes.get(key) === lane) workspaceLanes.delete(key); }
 }
-async function executeWorkspaceToolInLane(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
+async function executeWorkspaceToolInLane(root: string, name: string, raw: unknown, authorize: () => Promise<void>,
+  runtime?: WorkspaceCommandRuntime) {
   const input = RUNNER_BRIDGE_SCHEMAS.get(name)!.parse(raw) as Record<string, any>;
   await authorize();
   if (name === "workspace_list") {
@@ -198,11 +202,11 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
   const program = "/usr/bin/bwrap";
   const protectedPaths = await protectedWorkspaceDirectories(cwd);
   const masks = protectedPaths.flatMap(directory => ["--tmpfs", directory, "--remount-ro", directory]);
-  const args = ["--die-with-parent", "--unshare-all", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []), "--proc", "/proc", "--dev", "/dev", "--bind", cwd, cwd, ...masks, "--chdir", cwd, "--", input.program, ...input.args];
+  const args = ["--die-with-parent", "--unshare-all", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []), "--proc", "/proc", "--dev", "/dev", ...(runtime ? ["--tmpfs", "/tmp", "--tmpfs", "/dev/shm"] : []), "--bind", cwd, cwd, ...masks, ...(runtime ? ["--ro-bind", runtime.readOnlyRoot, runtime.readOnlyRoot] : []), "--chdir", cwd, "--", input.program, ...input.args];
   await authorize();
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const child = spawn(program, args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: privateHome, TMPDIR: privateHome, LANG: "en_US.UTF-8" } });
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: privateHome, TMPDIR: privateHome, LANG: "en_US.UTF-8", ...runtime?.environment } });
     let output = "", outputBytes = 0, truncated = false, stopped: string | null = null, checking = false;
     const capture = (bytes: Buffer) => { const available = Math.max(0, PAGE_BYTES - outputBytes); output += bytes.subarray(0, available).toString("utf8"); outputBytes += Math.min(available, bytes.length); truncated ||= bytes.length > available; };
     child.stdout.on("data", capture); child.stderr.on("data", capture);

@@ -387,7 +387,7 @@ RUN npm install --global --omit=dev \
     @google/gemini-cli@0.72.0 \
     @moonshot-ai/kimi-code@2.9.0 \
   && apt-get update \
-  && apt-get install -y --no-install-recommends openssh-client jq just \
+  && apt-get install -y --no-install-recommends openssh-client jq just build-essential pkg-config bubblewrap chromium-common \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
