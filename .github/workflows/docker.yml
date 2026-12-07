@@ -276,13 +276,6 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Stamping build version: ${version:-<none>}"
 
-      # ISO week stamp for the Dockerfile's tool layer: the layer caches
-      # across commits and re-pulls the @latest CLI tools when the week rolls
-      # over, instead of on every build.
-      - name: Compute tool cache epoch
-        id: tools-epoch
-        run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -466,11 +459,8 @@ jobs:
           MIGRATION_COUNT: ${{ steps.schema.outputs.count }}
         run: node scripts/docker-image-metadata.mjs
 
-      # Skip exporting mode=max registry cache (~2.5-3m after image push) on
-      # master commits when the content-addressed cache key (cacheable inputs +
-      # weekly CLI-tool epoch) matches the last published master image and no
-      # intermediate commit edited cacheable inputs. Tag builds stay read-only
-      # against :buildcache-<arch> so older release builds never clobber master.
+      # Release branches use distinct caches. Skip mode=max exports when
+      # the published image and the current build have identical cache inputs.
       - name: Compute BuildKit cache export policy
         id: cache-policy
         if: steps.promote.outputs.digest == ''
@@ -478,10 +468,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
           IMAGE_NAME: ${{ env.IMAGE_REPOSITORY }}
-          CACHE_REF: ${{ env.IMAGE_REPOSITORY }}:buildcache-${{ matrix.arch }}
+          CACHE_REF: ${{ env.IMAGE_REPOSITORY }}:buildcache-${{ github.repository == 'EmperorKonstantin/paperclip' && github.ref == 'refs/heads/untzr' && 'untzr-' || '' }}${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
           RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode }}
-          TOOLS_EPOCH: ${{ steps.tools-epoch.outputs.epoch }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
         run: node scripts/docker-cache-export-policy.mjs
 
       # Pre-warm the local Docker daemon with the most recent published master
@@ -513,7 +503,6 @@ jobs:
             PAPERCLIP_BUILD_VERSION=${{ steps.build-version.outputs.version }}
             PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
             PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.macos_runner_runtime.outputs.inputs_digest }}
-            CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
             ${{ needs.runner_image.outputs.build_args }}
           build-contexts: ${{ needs.runner_image.outputs.build_contexts }}
           platforms: ${{ matrix.platform }}
@@ -532,7 +521,7 @@ jobs:
           cache-from: |
             type=registry,ref=${{ env.IMAGE_REPOSITORY }}:buildcache-${{ matrix.arch }}
             ${{ github.ref == 'refs/heads/untzr' && format('type=registry,ref={0}:buildcache-untzr-{1}', env.IMAGE_REPOSITORY, matrix.arch) || '' }}
-          cache-to: ${{ github.repository == 'EmperorKonstantin/paperclip' && github.ref == 'refs/heads/untzr' && format('type=registry,ref={0}:buildcache-untzr-{1},mode=max', env.IMAGE_REPOSITORY, matrix.arch) || steps.cache-policy.outputs.cache_to }}
+          cache-to: ${{ steps.cache-policy.outputs.cache_to }}
           labels: |
             ${{ steps.meta.outputs.labels }}
             ${{ steps.cache-policy.outputs.cache_label }}

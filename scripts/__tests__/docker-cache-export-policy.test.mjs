@@ -45,30 +45,26 @@ test("isCacheableInputPath matches all Dockerfile cacheable inputs and ignores a
   }
 });
 
-test("computeBuildcacheKey is deterministic, order-independent, and sensitive to epoch and file bytes", () => {
+test("computeBuildcacheKey is deterministic, order-independent, and sensitive to Dockerfile and lockfile bytes", () => {
   const k1 = computeBuildcacheKey({
-    toolsEpoch: "2026-W48",
     files: [
       { path: "pnpm-lock.yaml", content: "lock-v1" },
       { path: "Dockerfile", content: "FROM node:24" },
     ],
   });
   const k2 = computeBuildcacheKey({
-    toolsEpoch: "2026-W48",
     files: [
       { path: "Dockerfile", content: "FROM node:24" },
       { path: "./pnpm-lock.yaml", content: "lock-v1" },
     ],
   });
-  const kWeekRollover = computeBuildcacheKey({
-    toolsEpoch: "2026-W49",
+  const kDockerfileChanged = computeBuildcacheKey({
     files: [
-      { path: "Dockerfile", content: "FROM node:24" },
+      { path: "Dockerfile", content: "FROM node:25" },
       { path: "pnpm-lock.yaml", content: "lock-v1" },
     ],
   });
   const kContentChanged = computeBuildcacheKey({
-    toolsEpoch: "2026-W48",
     files: [
       { path: "Dockerfile", content: "FROM node:24" },
       { path: "pnpm-lock.yaml", content: "lock-v2" },
@@ -77,10 +73,9 @@ test("computeBuildcacheKey is deterministic, order-independent, and sensitive to
 
   assert.match(k1, /^[0-9a-f]{64}$/);
   assert.equal(k1, k2);
-  assert.notEqual(k1, kWeekRollover);
+  assert.notEqual(k1, kDockerfileChanged);
   assert.notEqual(k1, kContentChanged);
-  assert.equal(computeBuildcacheKey({ toolsEpoch: "invalid", files: [{ path: "Dockerfile", content: "x" }] }), null);
-  assert.equal(computeBuildcacheKey({ toolsEpoch: "2026-W48", files: [] }), null);
+  assert.equal(computeBuildcacheKey({ files: [] }), null);
 });
 
 test("extractBuildcacheKeyFromInspectJson reads multi-arch and single-arch OCI labels safely", () => {
@@ -98,6 +93,19 @@ test("extractBuildcacheKeyFromInspectJson reads multi-arch and single-arch OCI l
   assert.equal(extractBuildcacheKeyFromInspectJson(JSON.stringify({ "linux/amd64": { config: { Labels: { [BUILDCACHE_KEY_LABEL]: "not-a-sha" } } } }), "linux/amd64"), null);
   assert.equal(extractBuildcacheKeyFromInspectJson("not json", "linux/amd64"), null);
   assert.equal(extractBuildcacheKeyFromInspectJson("", "linux/amd64"), null);
+});
+
+test("fork cache keys change with inline Runner inputs and reject a missing digest", () => {
+  const files = [{ path: "Dockerfile", content: "FROM node:24" }];
+  const first = computeBuildcacheKey({ files, runtimeDigest: `sha256:${KEY_A}` });
+  assert.notEqual(first, computeBuildcacheKey({ files, runtimeDigest: `sha256:${KEY_B}` }));
+  assert.equal(computeBuildcacheKey({ files, runtimeDigest: "" }), null);
+  const inspect = JSON.stringify({ config: { Labels: {
+    "org.opencontainers.image.revision": BASE_SHA,
+    [BUILDCACHE_KEY_LABEL]: first,
+  } } });
+  assert.equal(extractBuildcacheKeyFromInspectJson(inspect, "linux/amd64", BASE_SHA), first);
+  assert.equal(extractBuildcacheKeyFromInspectJson(inspect, "linux/amd64", "b".repeat(40)), null);
 });
 
 test("non-master refs (release tags) never overwrite shared master buildcache", () => {
@@ -149,6 +157,27 @@ test("decideDockerCacheExport skips export on master when content-addressed cach
   });
 });
 
+test("the Untzr fork can skip its own cache export with matching inline Runner inputs", () => {
+  const input = {
+    eventName: "push",
+    repository: "EmperorKonstantin/paperclip",
+    ref: "refs/heads/untzr",
+    cacheRef: "ghcr.io/emperorkonstantin/paperclip:buildcache-untzr-amd64",
+    runnerImageMode: "inline",
+    remoteCacheExists: true,
+    currentKey: KEY_A,
+    baseSha: BASE_SHA,
+    lastExportedKey: KEY_A,
+    interveningChangedFiles: ["server/src/index.ts"],
+  };
+  assert.equal(decideDockerCacheExport(input).reason, "cache-key-unchanged");
+  assert.equal(decideDockerCacheExport({ ...input, repository: "other/paperclip" }).reason, "non-master-ref-read-only");
+  for (const change of [{ currentKey: KEY_B }, { baseSha: null }, { remoteCacheExists: false }, { eventName: "workflow_dispatch" }]) {
+    const decision = decideDockerCacheExport({ ...input, ...change });
+    assert.equal(decision.cacheTo, `type=registry,ref=${input.cacheRef},mode=max`);
+  }
+});
+
 test("decideDockerCacheExport fails open to mode=max export on master whenever cache may be stale or missing", () => {
   const baseInput = {
     eventName: "push",
@@ -173,7 +202,7 @@ test("decideDockerCacheExport fails open to mode=max export on master whenever c
     ["missing remote cache", { ...baseInput, remoteCacheExists: false }, "remote-cache-missing", expectedLabel],
     ["no published ancestor", { ...baseInput, baseSha: null }, "no-published-ancestor", expectedLabel],
     ["ancestor missing cache key (e.g. merge-queue promotion)", { ...baseInput, lastExportedKey: null }, "ancestor-missing-cache-key", expectedLabel],
-    ["cache key changed (input edit or week rollover)", { ...baseInput, lastExportedKey: KEY_B }, "cache-key-changed", expectedLabel],
+    ["cache key changed", { ...baseInput, lastExportedKey: KEY_B }, "cache-key-changed", expectedLabel],
     ["intervening history unavailable", { ...baseInput, interveningChangedFiles: null }, "intervening-history-unavailable", expectedLabel],
     ["reverted cacheable edit in intervening commit", { ...baseInput, interveningChangedFiles: ["server/src/index.ts", "pnpm-lock.yaml"] }, "intervening-cacheable-edit:pnpm-lock.yaml", expectedLabel],
   ];
@@ -240,15 +269,15 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
 
   const policyStep = steps[policyIdx];
   assert.match(policyStep, /id: cache-policy/);
-  assert.match(policyStep, /CACHE_REF: ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(policyStep, /CACHE_REF: \$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-.*'untzr-' \|\| '' \}\}\$\{\{ matrix\.arch \}\}/);
   assert.match(policyStep, /PLATFORM: \$\{\{ matrix\.platform \}\}/);
   assert.match(policyStep, /RUNNER_IMAGE_MODE: \$\{\{ needs\.runner_image\.outputs\.mode \}\}/);
-  assert.match(policyStep, /TOOLS_EPOCH: \$\{\{ steps\.tools-epoch\.outputs\.epoch \}\}/);
+  assert.match(policyStep, /RUNTIME_INPUTS_DIGEST: \$\{\{ needs\.macos_runner_runtime\.outputs\.inputs_digest \}\}/);
   const runBlock = policyStep.slice(policyStep.indexOf("run:"));
   assert.doesNotMatch(runBlock, /\$\{\{/, "pass workflow expressions via env, not inline in run");
 
   const buildStep = steps[buildIdx];
-  assert.match(buildStep, /cache-from: type=registry,ref=ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(buildStep, /cache-from: \|\n\s+type=registry,ref=\$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
   assert.match(buildStep, /cache-to: \$\{\{ steps\.cache-policy\.outputs\.cache_to \}\}/);
   assert.match(buildStep, /\$\{\{ steps\.cache-policy\.outputs\.cache_label \}\}/);
 });

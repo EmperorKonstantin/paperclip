@@ -97,7 +97,6 @@ describe("the Runner image an application image build copies in docker.yml", () 
       "PAPERCLIP_BUILD_VERSION=${{ steps.build-version.outputs.version }}",
       "PAPERCLIP_BUILD_COMMIT=${{ github.sha }}",
       "PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
-      "CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}",
     ],
     buildContexts: [],
     labels: [
@@ -242,7 +241,6 @@ describe("the merge-queue build's Runner image in docker-merge-group.yml", () =>
       "PAPERCLIP_BUILD_VERSION=${{ steps.build-version.outputs.version }}",
       "PAPERCLIP_BUILD_COMMIT=${{ github.sha }}",
       "PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
-      "CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}",
     ],
     buildContexts: [],
     labels: ["${{ steps.meta.outputs.labels }}"],
