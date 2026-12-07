@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Decides whether `.github/workflows/docker.yml` should export its BuildKit
 // registry cache (`cache-to: ...,mode=max`) for this build, and computes the
-// content-addressed cache key stamped onto published `master` images.
+// content-addressed cache key stamped onto published release images.
 //
 // `mode=max` exports every intermediate stage, including the per-commit `build`
 // stage (~4 GB), which adds ~2.5-3 minutes *after* the production image has
@@ -28,7 +28,10 @@
 //      against an unpublished failed-and-reverted intermediate commit that may
 //      have overwritten `:buildcache-<arch>`).
 //
-// Any uncertainty fails open to exporting `mode=max` on `refs/heads/master`.
+// The Untzr fork owns separate per-architecture refs. It builds the Runner
+// inline, so its key also covers the Runner inputs. It only trusts the direct
+// first parent in case a prior push overwrote the cache without publishing.
+// Any uncertainty on a cache-owning branch causes a fresh export.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -39,8 +42,15 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_LOOKBACK_COMMITS = 10;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
+const RUNTIME_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 export const BUILDCACHE_KEY_LABEL = "io.github.paperclipai.buildcache.key";
+
+function cacheWriteScope(repository, ref) {
+  if (ref === "refs/heads/master") return "master";
+  if (repository === "EmperorKonstantin/paperclip" && ref === "refs/heads/untzr") return "untzr";
+  return null;
+}
 
 /**
  * Exact repository-relative paths read by Dockerfile stages whose layers are
@@ -81,11 +91,12 @@ export function isCacheableInputPath(filePath) {
  * Computes a deterministic 64-char SHA-256 fingerprint for every
  * cross-commit cacheable input file.
  *
- * @param {{ files: Array<{ path: string, content: Buffer | string }> }} input
+ * @param {{ files: Array<{ path: string, content: Buffer | string }>, runtimeDigest?: string }} input
  * @returns {string | null}
  */
-export function computeBuildcacheKey({ files }) {
+export function computeBuildcacheKey({ files, runtimeDigest }) {
   if (!Array.isArray(files) || files.length === 0) return null;
+  if (runtimeDigest !== undefined && !RUNTIME_DIGEST_RE.test(runtimeDigest)) return null;
 
   const sorted = [...files]
     .map((entry) => ({
@@ -96,6 +107,7 @@ export function computeBuildcacheKey({ files }) {
 
   const hash = createHash("sha256");
   hash.update("paperclip-buildcache-key-v2\n");
+  if (runtimeDigest) hash.update(`runtimeDigest=${runtimeDigest}\n`);
   for (const entry of sorted) {
     const fileDigest = createHash("sha256").update(entry.content).digest("hex");
     hash.update(`${entry.path}\0${fileDigest}\n`);
@@ -107,7 +119,7 @@ export function computeBuildcacheKey({ files }) {
  * Extracts `io.github.paperclipai.buildcache.key` from the JSON output of
  * `docker buildx imagetools inspect <ref> --format '{{json .Image}}'`.
  */
-export function extractBuildcacheKeyFromInspectJson(rawJson, platform) {
+export function extractBuildcacheKeyFromInspectJson(rawJson, platform, expectedRevision) {
   if (typeof rawJson !== "string" || rawJson.trim() === "") return null;
   let parsed;
   try {
@@ -121,6 +133,7 @@ export function extractBuildcacheKeyFromInspectJson(rawJson, platform) {
     ? parsed[platform]
     : parsed;
   const labels = entry?.config?.Labels ?? entry?.Config?.Labels;
+  if (expectedRevision && labels?.["org.opencontainers.image.revision"] !== expectedRevision) return null;
   const key = labels?.[BUILDCACHE_KEY_LABEL];
   return typeof key === "string" && HEX_64_RE.test(key) ? key : null;
 }
@@ -130,6 +143,7 @@ export function extractBuildcacheKeyFromInspectJson(rawJson, platform) {
  *
  * @param {{
  *   eventName?: string,
+ *   repository?: string,
  *   ref?: string,
  *   cacheRef: string,
  *   runnerImageMode?: string,
@@ -144,6 +158,7 @@ export function extractBuildcacheKeyFromInspectJson(rawJson, platform) {
  */
 export function decideDockerCacheExport({
   eventName,
+  repository,
   ref,
   cacheRef,
   runnerImageMode,
@@ -159,11 +174,12 @@ export function decideDockerCacheExport({
   }
   const normalizedCacheRef = cacheRef.trim();
   const validCurrentKey = typeof currentKey === "string" && HEX_64_RE.test(currentKey) ? currentKey : null;
+  const scope = cacheWriteScope(repository, ref);
 
   // Release tags and non-master refs read the shared master cache via
   // cache-from but must never overwrite it (concurrent older release builds
   // would otherwise evict master's dependency/tool layers).
-  if (ref !== "refs/heads/master") {
+  if (!scope) {
     return {
       shouldExport: false,
       cacheTo: "",
@@ -172,31 +188,31 @@ export function decideDockerCacheExport({
     };
   }
 
-  const labelForMaster = (!lockfileRefreshed && validCurrentKey)
+  const labelForRelease = (!lockfileRefreshed && validCurrentKey)
     ? `${BUILDCACHE_KEY_LABEL}=${validCurrentKey}`
     : "";
 
   const exportCache = (reason) => ({
     shouldExport: true,
     cacheTo: `type=registry,ref=${normalizedCacheRef},mode=max`,
-    cacheLabel: labelForMaster,
+    cacheLabel: labelForRelease,
     reason,
   });
   const skipCache = (reason) => ({
     shouldExport: false,
     cacheTo: "",
-    cacheLabel: labelForMaster,
+    cacheLabel: labelForRelease,
     reason,
   });
 
   if (eventName === "workflow_dispatch") {
-    return exportCache("manual-master-refresh");
+    return exportCache(`manual-${scope}-refresh`);
   }
   if (eventName !== "push") {
-    return exportCache("non-push-master-event");
+    return exportCache(`non-push-${scope}-event`);
   }
-  if (runnerImageMode !== "published") {
-    return exportCache("runner-image-not-published");
+  if (runnerImageMode !== (scope === "untzr" ? "inline" : "published")) {
+    return exportCache(scope === "untzr" ? "runner-image-not-inline" : "runner-image-not-published");
   }
   if (lockfileRefreshed) {
     return exportCache("lockfile-refreshed");
@@ -241,7 +257,7 @@ function isLockfileDirty() {
   return result.stdout.trim().length > 0;
 }
 
-function computeWorkspaceBuildcacheKey(repoRoot) {
+function computeWorkspaceBuildcacheKey(repoRoot, runtimeDigest) {
   const listed = runCommand("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], 15_000);
   if (listed.status !== 0) return null;
   const matchedPaths = listed.stdout
@@ -257,7 +273,7 @@ function computeWorkspaceBuildcacheKey(repoRoot) {
       return null;
     }
   }
-  return computeBuildcacheKey({ files });
+  return computeBuildcacheKey({ files, runtimeDigest });
 }
 
 function checkRemoteCacheExists(cacheRef) {
@@ -265,7 +281,7 @@ function checkRemoteCacheExists(cacheRef) {
   return result.status === 0;
 }
 
-function findRecentPublishedMasterAncestor(imageName, platform, lookbackCommits) {
+function findRecentPublishedAncestor(imageName, platform, lookbackCommits, scope) {
   const revList = runCommand(
     "git",
     ["rev-list", "--first-parent", "-n", String(lookbackCommits + 1), "HEAD"],
@@ -279,15 +295,16 @@ function findRecentPublishedMasterAncestor(imageName, platform, lookbackCommits)
     .slice(1); // skip HEAD itself
 
   for (const sha of commits) {
+    const tagSha = scope === "untzr" ? sha.slice(0, 7) : sha;
     const inspect = runCommand(
       "docker",
-      ["buildx", "imagetools", "inspect", `${imageName}:sha-${sha}`, "--format", "{{json .Image}}"],
+      ["buildx", "imagetools", "inspect", `${imageName}:sha-${tagSha}`, "--format", "{{json .Image}}"],
       20_000,
     );
     if (inspect.status === 0) {
       return {
         baseSha: sha,
-        lastExportedKey: extractBuildcacheKeyFromInspectJson(inspect.stdout, platform),
+        lastExportedKey: extractBuildcacheKeyFromInspectJson(inspect.stdout, platform, scope === "untzr" ? sha : undefined),
       };
     }
   }
@@ -316,6 +333,7 @@ function writeGitHubOutputs(outputPath, values) {
 
 function main() {
   const eventName = process.env.EVENT_NAME ?? process.env.GITHUB_EVENT_NAME ?? "";
+  const repository = process.env.GITHUB_REPOSITORY ?? "";
   const ref = process.env.REF ?? process.env.GITHUB_REF ?? "";
   const imageName = (process.env.IMAGE_NAME ?? "").trim();
   const cacheRef = (process.env.CACHE_REF ?? "").trim();
@@ -326,9 +344,10 @@ function main() {
     ? parsedLookback
     : DEFAULT_LOOKBACK_COMMITS;
 
-  const isMaster = ref === "refs/heads/master";
-  const lockfileRefreshed = isMaster ? isLockfileDirty() : false;
-  const currentKey = isMaster ? computeWorkspaceBuildcacheKey(process.cwd()) : null;
+  const scope = cacheWriteScope(repository, ref);
+  const lockfileRefreshed = scope ? isLockfileDirty() : false;
+  const runtimeDigest = scope === "untzr" ? process.env.RUNTIME_INPUTS_DIGEST ?? "" : undefined;
+  const currentKey = scope ? computeWorkspaceBuildcacheKey(process.cwd(), runtimeDigest) : null;
 
   let remoteCacheExists = false;
   let baseSha = null;
@@ -336,9 +355,9 @@ function main() {
   let interveningChangedFiles = null;
 
   const canSkipCandidate =
-    isMaster
+    scope
     && eventName === "push"
-    && runnerImageMode === "published"
+    && runnerImageMode === (scope === "untzr" ? "inline" : "published")
     && !lockfileRefreshed
     && currentKey !== null
     && imageName.length > 0;
@@ -346,7 +365,7 @@ function main() {
   if (canSkipCandidate) {
     remoteCacheExists = checkRemoteCacheExists(cacheRef);
     if (remoteCacheExists) {
-      ({ baseSha, lastExportedKey } = findRecentPublishedMasterAncestor(imageName, platform, lookbackCommits));
+      ({ baseSha, lastExportedKey } = findRecentPublishedAncestor(imageName, platform, scope === "untzr" ? 1 : lookbackCommits, scope));
       if (baseSha && lastExportedKey === currentKey) {
         interveningChangedFiles = listInterveningChangedFiles(baseSha);
       }
@@ -355,6 +374,7 @@ function main() {
 
   const decision = decideDockerCacheExport({
     eventName,
+    repository,
     ref,
     cacheRef,
     runnerImageMode,
