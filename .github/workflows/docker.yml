@@ -92,7 +92,7 @@ jobs:
 
   macos_runner_runtime:
     needs: cached_macos_runner_runtime
-    if: ${{ !cancelled() && needs.cached_macos_runner_runtime.outputs.artifact_name == '' }}
+    if: ${{ !cancelled() && !needs.cached_macos_runner_runtime.outputs.artifact_name }}
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -266,7 +266,7 @@ jobs:
   # available to self-hosted installations and downstream image composers.
   build-and-push:
     needs: [reuse_canary_image, runner_image, cached_macos_runner_runtime, macos_runner_runtime]
-    if: ${{ !cancelled() && (needs.cached_macos_runner_runtime.outputs.artifact_name != '' || needs.macos_runner_runtime.result == 'success') && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
+    if: ${{ !cancelled() && ((needs.cached_macos_runner_runtime.outputs.artifact_name && needs.cached_macos_runner_runtime.result == 'success') || needs.macos_runner_runtime.result == 'success') && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     strategy:
       # Independent legs: one architecture failing should still publish
       # nothing, but it must not also hide the other's logs behind a

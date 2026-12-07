@@ -68,16 +68,19 @@ test("canary reuse gates both native builds and still runs convergent promotion"
   assert.match(reuse, /node scripts\/reuse-canary-image.mjs/);
   const build = workflow.split("  build-and-push:\n")[1].split("  merge-and-push:\n")[0];
   const dependencies = build.match(/^    needs: \[([^\]]+)\]/m)[1].split(", ").sort();
-  for (const dependency of ["reuse_canary_image", "runner_image", "macos_runner_runtime"]) assert.ok(dependencies.includes(dependency));
+  for (const dependency of ["reuse_canary_image", "runner_image", "cached_macos_runner_runtime", "macos_runner_runtime"]) assert.ok(dependencies.includes(dependency));
   assert.match(build, /!cancelled\(\).*result == 'skipped'.*result == 'success'.*outputs.reused == 'false'/);
   const expression = build.match(/^    if: \$\{\{ (.+) \}\}$/m)[1];
-  for (const [mac, reuse, reused, expected] of [
+  for (const [mac, reuse, reused, expected, artifactName = ""] of [
     ["success", "skipped", undefined, true], ["success", "success", "false", true],
     ["success", "success", "true", false], ["success", "failure", undefined, false],
     ["failure", "skipped", undefined, false], ["cancelled", "success", "false", false],
     ["skipped", "skipped", undefined, false],
+    ["skipped", "skipped", undefined, true, "verified-runtime"],
+    ["skipped", "success", "true", false, "verified-runtime"],
   ]) {
     assert.equal(runInNewContext(expression, { cancelled: () => false, needs: {
+      cached_macos_runner_runtime: { result: "success", outputs: { artifact_name: artifactName } },
       macos_runner_runtime: { result: mac }, reuse_canary_image: { result: reuse, outputs: { reused } },
     } }), expected);
   }

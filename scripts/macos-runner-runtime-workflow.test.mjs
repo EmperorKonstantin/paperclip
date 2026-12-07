@@ -72,7 +72,7 @@ test("the Untzr release only replaces native execution with a verified identical
   assert.match(verify.run, /macos-runner-runtime\.mjs install[\s\S]*"\$RUNTIME_INPUTS_DIGEST"/);
   assert.equal(cache.steps.find(step => step.id === "upload").if, "steps.verify.outcome == 'success'");
   assert.match(cache.outputs.artifact_name, /steps.upload.outcome == 'success'/);
-  assert.match(jobs.macos_runner_runtime.if, /needs.cached_macos_runner_runtime.outputs.artifact_name == ''/);
+  assert.match(jobs.macos_runner_runtime.if, /!needs.cached_macos_runner_runtime.outputs.artifact_name/);
   assert.match(jobs["build-and-push"].if, /needs.macos_runner_runtime.result == 'success'/);
 });
 
