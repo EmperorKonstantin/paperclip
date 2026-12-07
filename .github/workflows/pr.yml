@@ -13,7 +13,29 @@ permissions:
 
 jobs:
   ci:
-    if: github.event.action != 'labeled' || github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci'
-    # Master requires CODEOWNERS review for .github/**, including this workflow.
-    # The AWS runner group permits pr-trusted.yml@refs/heads/master.
+    if: >-
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'profile-ci' ||
+       github.event.label.name == 'full-ci') &&
+      !(github.repository == 'EmperorKonstantin/paperclip' &&
+      github.repository_id == '1471406865' &&
+      github.event.pull_request.base.ref == 'untzr' &&
+      github.event.pull_request.base.repo.id == 1471406865 &&
+      github.event.pull_request.head.repo.id == 1471406865)
+    # Preserve upstream's reviewed workflow for every other pull request.
     uses: paperclipai/paperclip/.github/workflows/pr-trusted.yml@master
+
+  fork_ci:
+    name: ci
+    if: >-
+      (github.event.action != 'labeled' ||
+       github.event.label.name == 'profile-ci' ||
+       github.event.label.name == 'full-ci') &&
+      github.repository == 'EmperorKonstantin/paperclip' &&
+      github.repository_id == '1471406865' &&
+      github.event.pull_request.base.ref == 'untzr' &&
+      github.event.pull_request.base.repo.id == 1471406865 &&
+      github.event.pull_request.head.repo.id == 1471406865
+    uses: ./.github/workflows/pr-trusted.yml
+    with:
+      untzr_hosted: true

@@ -23,7 +23,8 @@ test("trusted workflow fallbacks preserve every declared partition and command f
   const legacyPlan = structuredClone(fullPlan);
   for (const lane of Object.values(legacyPlan.jobs)) delete lane.hosted_matrix;
   const awsRunner = "runs-on/fleet=paperclip-public-pr-x64/env=public-ci";
-  const evalMatrix = (expression, { runner, planJson }) => vm.runInNewContext(expression, {
+  const evalMatrix = (expression, { runner, planJson, untzrHosted = false }) => vm.runInNewContext(expression, {
+    inputs: { untzr_hosted: untzrHosted },
     fromJSON: JSON.parse,
     toJSON: JSON.stringify,
     needs: { gate: { outputs: { runner, plan: planJson } }, test_selection: { outputs: { plan: "" } } },
@@ -42,6 +43,19 @@ test("trusted workflow fallbacks preserve every declared partition and command f
     assert.deepEqual(evalMatrix(expression, { runner: awsRunner, planJson: JSON.stringify(fullPlan) }), fullPlan.jobs[job].matrix, `${job} aws plan`);
     assert.deepEqual(evalMatrix(expression, { runner: "ubuntu-latest", planJson: JSON.stringify(fullPlan) }), fullPlan.jobs[job].hosted_matrix, `${job} hosted plan`);
     assert.deepEqual(evalMatrix(expression, { runner: "ubuntu-latest", planJson: JSON.stringify(legacyPlan) }), legacyPlan.jobs[job].matrix, `${job} legacy plan compat`);
+    if (job === "general_tests" || job === "e2e_shards") {
+      const parallel = block.match(/      max-parallel: \$\{\{ (.+) \}\}$/m)?.[1];
+      assert.ok(parallel, `${job}: missing max-parallel expression`);
+      assert.equal(evalMatrix(parallel, { runner: "ubuntu-latest", planJson: "" }), 4);
+      assert.equal(evalMatrix(parallel, { runner: "ubuntu-latest", planJson: "", untzrHosted: true }),
+        job === "general_tests" ? 8 : 6);
+    }
+    if (job === "e2e_shards") {
+      const fork = evalMatrix(expression, { runner: "ubuntu-latest", planJson: JSON.stringify(fullPlan), untzrHosted: true });
+      assert.deepEqual(fork.include.map(({ shard_index, shard_count }) => [shard_index, shard_count]),
+        Array.from({ length: 6 }, (_, index) => [index, 6]));
+    }
+
   }
 });
 
@@ -504,6 +518,12 @@ test("the real routing step uses pinned trusted definitions and defaults to full
     const gitBin = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
     const git = (...args) => execFileSync(gitBin, args, { cwd: repository, encoding: "utf8" }).trim();
     git("init", "-q", "-b", "main"); git("config", "user.name", "CI"); git("config", "user.email", "ci@example.invalid");
+    const pinnedFiles = [".github/scripts/ci-plan.mjs", ".github/scripts/ci-inputs.mjs", ".github/scripts/ci-diff.mjs",
+      ".github/ci-task-matrix.json", "turbo.json"];
+    for (const file of pinnedFiles) {
+      mkdirSync(path.dirname(path.join(repository, file)), { recursive: true });
+      writeFileSync(path.join(repository, file), readFileSync(new URL(file, root)));
+    }
     writeFileSync(path.join(repository, "base"), "base"); git("add", "."); git("commit", "-qm", "base");
     git("checkout", "-qb", "pr");
     mkdirSync(path.join(repository, "ui/src/components"), { recursive: true });
@@ -519,7 +539,8 @@ test("the real routing step uses pinned trusted definitions and defaults to full
     writeFileSync(path.join(directory, "git"), `#!/usr/bin/env node
 const {spawnSync}=require('node:child_process');
 if(process.env.TEST_GIT_FAILURE==='true')process.exit(1);
-const args=process.argv.slice(2).map(a=>a==='https://github.com/paperclipai/paperclip.git'?process.env.TEST_GIT_REPOSITORY:a);
+const url=process.env.TEST_FORK === 'true' ? 'https://github.com/EmperorKonstantin/paperclip.git' : 'https://github.com/paperclipai/paperclip.git';
+const args=process.argv.slice(2).map(a=>a===url?process.env.TEST_GIT_REPOSITORY:a);
 const r=spawnSync(${JSON.stringify(gitBin)},args,{stdio:'inherit'});process.exit(r.status??1);
 `);
     chmodSync(path.join(directory, "git"), 0o755);
@@ -527,6 +548,7 @@ const r=spawnSync(${JSON.stringify(gitBin)},args,{stdio:'inherit'});process.exit
     writeFileSync(gh, `#!/usr/bin/env node
 const fs = require('node:fs'), path = require('node:path');
 const endpoint = process.argv.find(arg => arg.startsWith('/repos/'));
+if (process.env.TEST_FORK === 'true') process.exit(4);
 if (endpoint?.endsWith('/git/ref/heads/master')) console.log('a'.repeat(40));
 else if (endpoint?.includes('/contents/')) {
   if (process.env.TEST_FETCH_FAILURE === 'true') process.exit(1);
@@ -537,11 +559,26 @@ else if (endpoint?.includes('/contents/')) {
 else process.exit(3);
 `);
     chmodSync(gh, 0o755);
-    for (const overrides of [{}, { TEST_FETCH_FAILURE: "true" }, { TEST_GIT_FAILURE: "true" }, { PROFILE_CI: "true" }, { STACK_JSON: "{}" }, { FULL_CI: "false" }]) {
+    const fork = { TEST_FORK: "true", GITHUB_REPOSITORY: "EmperorKonstantin/paperclip",
+      GITHUB_REPOSITORY_ID: "1471406865", EVENT_BASE_REPOSITORY_ID: "1471406865",
+      EVENT_HEAD_REPOSITORY_ID: "1471406865", PR_BASE_REF: "untzr", EVENT_BASE_SHA: base };
+    const cases = [
+      [{}, false], [{ TEST_FETCH_FAILURE: "true" }, true], [{ TEST_GIT_FAILURE: "true" }, true],
+      [{ PROFILE_CI: "true" }, false], [{ STACK_JSON: "{}" }, false], [{ FULL_CI: "false" }, true],
+      [fork, false], [{ ...fork, FORCE_FULL_CI: "true" }, false],
+      [{ ...fork, EVENT_BASE_SHA: "c".repeat(40) }, true],
+      [{ ...fork, EVENT_HEAD_REPOSITORY_ID: "123" }, true],
+      [{ ...fork, EVENT_BASE_REPOSITORY_ID: "123" }, true],
+      [{ ...fork, PR_BASE_REF: "master" }, true],
+      [{ ...fork, EVENT_HEAD_SHA: "d".repeat(40) }, true],
+      [{ ...fork, TEST_GIT_FAILURE: "true" }, true],
+    ];
+    for (const [overrides, fallback] of cases) {
       const output = path.join(directory, "output");
       writeFileSync(output, "");
       const result = spawnSync("bash", ["-c", shell], { encoding: "utf8", env: {
         ...process.env, PATH: `${directory}:${process.env.PATH}`, TEST_TRUSTED_ROOT: root.pathname,
+        GITHUB_REPOSITORY: "paperclipai/paperclip", GITHUB_REPOSITORY_ID: "1170821064",
         RUNNER_TEMP: directory, FULL_CI: "true", PROFILE_CI: "false", FORCE_FULL_CI: "false",
         CI_INCREMENTAL_MODE: "enabled", STACK_JSON: "null", EVENT_BASE_SHA: "b".repeat(40), EVENT_HEAD_SHA: prHead, EVENT_MERGE_SHA: merge,
         TEST_GIT_REPOSITORY: repository,
@@ -549,11 +586,11 @@ else process.exit(3);
       } });
       assert.equal(result.status, 0, result.stderr);
       const value = readFileSync(output, "utf8").trim();
-      if (overrides.TEST_FETCH_FAILURE || overrides.TEST_GIT_FAILURE || overrides.FULL_CI === "false") assert.equal(value, "plan=");
+      if (fallback) assert.equal(value, "plan=", JSON.stringify(overrides));
       else {
         assert.notEqual(value, "plan=", `${JSON.stringify(overrides)}: ${result.stderr}`);
         const resultPlan = JSON.parse(value.slice("plan=".length));
-        assert.equal(resultPlan.jobs.general_tests.selected, overrides.PROFILE_CI || overrides.STACK_JSON ? 28 : 2);
+        assert.equal(resultPlan.jobs.general_tests.selected, overrides.PROFILE_CI || overrides.STACK_JSON || overrides.FORCE_FULL_CI ? 28 : 2);
         assert.equal(resultPlan.diff.base, base);
         assert.deepEqual(resultPlan.changed, ["ui/src/components/Sidebar.tsx"]);
       }
