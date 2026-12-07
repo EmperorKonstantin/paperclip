@@ -14897,9 +14897,11 @@ export function issueRoutes(
           Object.keys(req.body).some(key => !fields.includes(key))
       ))) throw unprocessable("Workflow stage activation requires a guarded assignment to todo");
       if (req.body?.expectedCompletedAssignee !== undefined) {
-        if (req.body.expectedStatusVersion === undefined || req.body.assigneeAgentId !== null ||
-            Object.keys(req.body).some(key => !["assigneeAgentId", "expectedStatusVersion", "expectedCompletedAssignee"].includes(key))) {
-          throw unprocessable("expectedCompletedAssignee requires a versioned assignee-only clear");
+        const fields = Object.keys(req.body).filter(key => key !== "expectedStatusVersion" && key !== "expectedCompletedAssignee");
+        const clear = fields.length === 1 && fields[0] === "assigneeAgentId" && req.body.assigneeAgentId === null;
+        const reopen = fields.length === 1 && fields[0] === "status" && req.body.status === "todo";
+        if (req.body.expectedStatusVersion === undefined || (!clear && !reopen)) {
+          throw unprocessable("expectedCompletedAssignee requires a versioned assignee clear or status-only reopen");
         }
       } else if (req.body?.expectedStatusVersion !== undefined && (
         req.body.status !== "todo" ||

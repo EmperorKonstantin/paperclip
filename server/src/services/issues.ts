@@ -11848,10 +11848,12 @@ export function issueService(db: Db) {
         ...issueData
       } = data;
       if (expectedCompletedAssignee !== undefined) {
-        if (expectedStatusVersion === undefined || issueData.assigneeAgentId !== null ||
-            Object.keys(issueData).some(key => key !== "assigneeAgentId") ||
+        const fields = Object.keys(issueData);
+        const clear = fields.length === 1 && fields[0] === "assigneeAgentId" && issueData.assigneeAgentId === null;
+        const reopen = fields.length === 1 && fields[0] === "status" && issueData.status === "todo";
+        if (expectedStatusVersion === undefined || (!clear && !reopen) ||
             nextLabelIds !== undefined || blockedByIssueIds !== undefined || expectedExecutionPolicy !== undefined) {
-          throw unprocessable("expectedCompletedAssignee requires a versioned assignee-only clear");
+          throw unprocessable("expectedCompletedAssignee requires a versioned assignee clear or status-only reopen");
         }
       } else if (expectedStatusVersion !== undefined && (
         issueData.status !== "todo" || Object.keys(issueData).some(key => key !== "status") ||
