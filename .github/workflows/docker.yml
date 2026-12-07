@@ -470,7 +470,8 @@ jobs:
           IMAGE_NAME: ${{ env.IMAGE_REPOSITORY }}
           CACHE_REF: ${{ env.IMAGE_REPOSITORY }}:buildcache-${{ github.repository == 'EmperorKonstantin/paperclip' && github.ref == 'refs/heads/untzr' && 'untzr-' || '' }}${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
-          RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode }}
+          # The Docker build makes its own Runner when the resolver is skipped.
+          RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode || 'inline' }}
           RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
         run: node scripts/docker-cache-export-policy.mjs
 

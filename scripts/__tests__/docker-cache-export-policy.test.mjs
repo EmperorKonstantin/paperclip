@@ -271,7 +271,7 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
   assert.match(policyStep, /id: cache-policy/);
   assert.match(policyStep, /CACHE_REF: \$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-.*'untzr-' \|\| '' \}\}\$\{\{ matrix\.arch \}\}/);
   assert.match(policyStep, /PLATFORM: \$\{\{ matrix\.platform \}\}/);
-  assert.match(policyStep, /RUNNER_IMAGE_MODE: \$\{\{ needs\.runner_image\.outputs\.mode \}\}/);
+  assert.match(policyStep, /RUNNER_IMAGE_MODE: \$\{\{ needs\.runner_image\.outputs\.mode \|\| 'inline' \}\}/);
   assert.match(policyStep, /RUNTIME_INPUTS_DIGEST: \$\{\{ needs\.macos_runner_runtime\.outputs\.inputs_digest \}\}/);
   const runBlock = policyStep.slice(policyStep.indexOf("run:"));
   assert.doesNotMatch(runBlock, /\$\{\{/, "pass workflow expressions via env, not inline in run");
