@@ -41,16 +41,16 @@ function stageBody(source: string, stageName: string): string {
   return source.slice(start, end);
 }
 
-it("keeps per-build runtime metadata out of the weekly CLI-install cache", () => {
+it("keeps per-build runtime metadata out of the pinned CLI-install layer", () => {
   const production = stageBody(dockerfile, "production");
-  const tools = production.search(/^RUN echo "cli-tools-epoch:/m);
+  const tools = production.search(/^RUN npm install --global --omit=dev\b/m);
   const entrypoint = production.search(/^RUN chmod \+x \/usr\/local\/bin\/docker-entrypoint\.sh/m);
   const runtime = production.search(/^ENV NODE_ENV=production/m);
-  const epoch = production.search(/^ARG CLI_TOOLS_CACHE_EPOCH\b/m);
   expect(tools).toBeGreaterThanOrEqual(0);
   expect(entrypoint).toBeGreaterThan(tools);
-  expect(epoch).toBeGreaterThanOrEqual(0);
-  expect(epoch).toBeLessThan(tools);
+  expect(production.slice(tools, entrypoint).match(/^[ ]+\S+@\d+\.\d+\.\d+ \\$/gm)).toHaveLength(5);
+  expect(production).not.toMatch(/CLI_TOOLS_CACHE_EPOCH|@latest/);
+  expect(stageBody(dockerfile, "base")).toMatch(/^FROM node:\d+\.\d+\.\d+-trixie-slim@sha256:[a-f0-9]{64} AS base$/m);
   for (const name of ["PAPERCLIP_BUILD_VERSION", "PAPERCLIP_BUILD_COMMIT"]) {
     const declarations = [...production.matchAll(new RegExp(`^ARG ${name}\\b`, "gm"))];
     expect(declarations).toHaveLength(1);
@@ -192,12 +192,14 @@ describe("Standard image remote provider pack", () => {
     expect(pack).toContain("RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \\\n");
     expect(pack).toContain("if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then");
     expect(pack).toContain("cp -a /runner-artifacts/provider-pack/. /provider-pack/");
-    expect(pack).toContain("cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/;");
+    expect(pack).toContain("cd /provider-pack-transport;");
+    expect(pack).toContain("cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json .;");
     expect(pack).toContain("mkdir -p /provider-pack");
     expect(pack).toContain("Skipping remote provider pack");
     expect(production.match(/^COPY .*--from=runner-provider-pack .*$/gm)).toEqual([
       "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/",
       "COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack",
+      "COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-stable-transport/ /opt/paperclip-runner/",
       "COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/",
     ]);
     expect(production).toContain("--from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack");

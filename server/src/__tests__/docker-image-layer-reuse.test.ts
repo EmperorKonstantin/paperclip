@@ -38,10 +38,12 @@ it("copies the large provider-pack files as a linked layer with fixed timestamps
   const pack = stageBody("runner-provider-pack");
   const copy = pack.indexOf("cp -a /runner-artifacts/provider-pack/. /provider-pack/");
   const split = pack.indexOf("mv \"$1\" \"/provider-pack-large/$1\"");
-  const timestamps = pack.indexOf("find /provider-pack-large -exec touch -h -d @0 {} +");
+  const splitArchives = pack.indexOf('mv "provider-pack.archives/$index.tar.zst" /provider-pack-stable-transport/provider-pack.archives/');
+  const timestamps = pack.indexOf("find /provider-pack-large /provider-pack-stable-transport -exec touch -h -d @0 {} +");
   expect(copy).toBeGreaterThanOrEqual(0);
   expect(split).toBeGreaterThan(copy);
-  expect(timestamps).toBeGreaterThan(split);
+  expect(splitArchives).toBeGreaterThan(copy);
+  expect(timestamps).toBeGreaterThan(Math.max(split, splitArchives));
   expect(pack.match(/^RUN /gm)).toHaveLength(1);
 
   const production = stageBody("production");
@@ -53,6 +55,14 @@ it("copies the large provider-pack files as a linked layer with fixed timestamps
   );
   expect(large, "large files need --link so the layer does not depend on the app layer").toBeGreaterThanOrEqual(0);
   expect(rest).toBeGreaterThan(large);
+  const stableTransport = production.search(
+    /^COPY --link --chown=0:0 --from=runner-provider-pack \/provider-pack-stable-transport\/ \/opt\/paperclip-runner\/$/m,
+  );
+  const changingTransport = production.search(
+    /^COPY --from=runner-provider-pack \/provider-pack-transport\/ \/opt\/paperclip-runner\/$/m,
+  );
+  expect(stableTransport).toBeGreaterThanOrEqual(0);
+  expect(changingTransport).toBeGreaterThan(stableTransport);
 });
 
 function linkedCopyOwners(text: string): string[] {
