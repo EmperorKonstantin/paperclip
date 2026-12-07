@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { agents, executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { badRequest, conflict, forbidden } from "../errors.js";
@@ -77,7 +77,12 @@ async function authorizeUntzrCheckout(tx: Db, binding: RunBinding, lock: boolean
     eq(executionWorkspaces.id, issue.executionWorkspaceId),
     eq(executionWorkspaces.companyId, issue.companyId),
     eq(executionWorkspaces.projectId, execution.data.projectId),
-    eq(executionWorkspaces.providerType, "local_fs"),
+    eq(executionWorkspaces.projectWorkspaceId, execution.data.workspaceId),
+    eq(executionWorkspaces.mode, "isolated_workspace"),
+    eq(executionWorkspaces.strategyType, "git_worktree"),
+    eq(executionWorkspaces.status, "active"),
+    // Older managed worktrees persisted the generic local filesystem provider.
+    inArray(executionWorkspaces.providerType, ["git_worktree", "local_fs"]),
   ));
   if (!workspace?.cwd) throw forbidden("The verified local checkout is unavailable.");
   return { issue, run, actor, cwd: workspace.cwd, publication: execution.data.publication };
