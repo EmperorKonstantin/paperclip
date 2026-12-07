@@ -222,7 +222,6 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           pnpm install --resolution-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile
-          echo "TOOLS_EPOCH=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4
         with:
           buildkitd-config-inline: |
@@ -243,7 +242,6 @@ jobs:
             CLOUD_BUNDLED_SERVER_DEPS=@sentry/node
             PAPERCLIP_BUILD_COMMIT=${{ inputs.source_ref }}
             PAPERCLIP_BUILD_VERSION=0.0.0-preview.g${{ inputs.source_ref }}
-            CLI_TOOLS_CACHE_EPOCH=${{ env.TOOLS_EPOCH }}
           labels: |
             org.opencontainers.image.revision=${{ inputs.source_ref }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

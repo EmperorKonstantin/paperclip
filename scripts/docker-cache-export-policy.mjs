@@ -14,9 +14,8 @@
 //    `master`'s shared cache.
 // 2. Every `Build and push by digest` on `refs/heads/master` (with a clean
 //    lockfile) stamps `io.github.paperclipai.buildcache.key=<sha256>` on the
-//    published per-arch image config, where `<sha256>` hashes
-//    `CLI_TOOLS_CACHE_EPOCH` plus the exact bytes of every cross-commit
-//    cacheable Dockerfile input.
+//    published per-arch image config, where `<sha256>` hashes the exact bytes
+//    of every cross-commit cacheable Dockerfile input.
 // 3. A `push` to `refs/heads/master` skips `cache-to` ONLY when:
 //    - the Runner image is published (not inline),
 //    - `pnpm-lock.yaml` was not mutated in the checkout,
@@ -24,8 +23,7 @@
 //    - the most recent published `master` ancestor (in the last 10 commits)
 //      carries a matching `io.github.paperclipai.buildcache.key` for this
 //      platform (automatically failing open if that ancestor was promoted from
-//      the merge queue without writing cache, or if any input or ISO week
-//      changed), AND
+//      the merge queue without writing cache, or if any input changed), AND
 //    - no commit in `baseSha..HEAD` touched a cacheable input (protecting
 //      against an unpublished failed-and-reverted intermediate commit that may
 //      have overwritten `:buildcache-<arch>`).
@@ -41,7 +39,6 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_LOOKBACK_COMMITS = 10;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
-const ISO_WEEK_EPOCH_RE = /^\d{4}-W\d{2}$/;
 
 export const BUILDCACHE_KEY_LABEL = "io.github.paperclipai.buildcache.key";
 
@@ -81,14 +78,13 @@ export function isCacheableInputPath(filePath) {
 }
 
 /**
- * Computes a deterministic 64-char SHA-256 fingerprint for `CLI_TOOLS_CACHE_EPOCH`
- * and every cross-commit cacheable input file.
+ * Computes a deterministic 64-char SHA-256 fingerprint for every
+ * cross-commit cacheable input file.
  *
- * @param {{ toolsEpoch: string, files: Array<{ path: string, content: Buffer | string }> }} input
+ * @param {{ files: Array<{ path: string, content: Buffer | string }> }} input
  * @returns {string | null}
  */
-export function computeBuildcacheKey({ toolsEpoch, files }) {
-  if (typeof toolsEpoch !== "string" || !ISO_WEEK_EPOCH_RE.test(toolsEpoch)) return null;
+export function computeBuildcacheKey({ files }) {
   if (!Array.isArray(files) || files.length === 0) return null;
 
   const sorted = [...files]
@@ -99,8 +95,7 @@ export function computeBuildcacheKey({ toolsEpoch, files }) {
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
   const hash = createHash("sha256");
-  hash.update("paperclip-buildcache-key-v1\n");
-  hash.update(`toolsEpoch=${toolsEpoch}\n`);
+  hash.update("paperclip-buildcache-key-v2\n");
   for (const entry of sorted) {
     const fileDigest = createHash("sha256").update(entry.content).digest("hex");
     hash.update(`${entry.path}\0${fileDigest}\n`);
@@ -246,8 +241,7 @@ function isLockfileDirty() {
   return result.stdout.trim().length > 0;
 }
 
-function computeWorkspaceBuildcacheKey(repoRoot, toolsEpoch) {
-  if (!ISO_WEEK_EPOCH_RE.test(toolsEpoch)) return null;
+function computeWorkspaceBuildcacheKey(repoRoot) {
   const listed = runCommand("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], 15_000);
   if (listed.status !== 0) return null;
   const matchedPaths = listed.stdout
@@ -263,7 +257,7 @@ function computeWorkspaceBuildcacheKey(repoRoot, toolsEpoch) {
       return null;
     }
   }
-  return computeBuildcacheKey({ toolsEpoch, files });
+  return computeBuildcacheKey({ files });
 }
 
 function checkRemoteCacheExists(cacheRef) {
@@ -327,7 +321,6 @@ function main() {
   const cacheRef = (process.env.CACHE_REF ?? "").trim();
   const platform = (process.env.PLATFORM ?? "").trim();
   const runnerImageMode = (process.env.RUNNER_IMAGE_MODE ?? "").trim();
-  const toolsEpoch = (process.env.TOOLS_EPOCH ?? "").trim();
   const parsedLookback = Number.parseInt(process.env.MAX_ANCESTOR_LOOKBACK ?? "", 10);
   const lookbackCommits = Number.isInteger(parsedLookback) && parsedLookback > 0
     ? parsedLookback
@@ -335,7 +328,7 @@ function main() {
 
   const isMaster = ref === "refs/heads/master";
   const lockfileRefreshed = isMaster ? isLockfileDirty() : false;
-  const currentKey = isMaster ? computeWorkspaceBuildcacheKey(process.cwd(), toolsEpoch) : null;
+  const currentKey = isMaster ? computeWorkspaceBuildcacheKey(process.cwd()) : null;
 
   let remoteCacheExists = false;
   let baseSha = null;

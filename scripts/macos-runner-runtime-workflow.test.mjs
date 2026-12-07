@@ -26,6 +26,21 @@ test("downloaded runtime inputs keep the image checkout clean", () => {
   assert.deepEqual(ignored.trim().split("\n"), paths);
 });
 
+test("a missing or invalid cached download falls back to a fresh native build", () => {
+  const { jobs } = YAML.parse(read(".github/workflows/macos-runner-runtime.yml"));
+  const download = jobs.build.steps.find(step => step.id === "download-cache");
+  const reuse = jobs.build.steps.find(step => step.id === "reuse-cache");
+  assert.equal(download.with["artifact-ids"], "${{ steps.cached.outputs.artifact_id }}");
+  assert.equal(download.with["digest-mismatch"], "error");
+  assert.equal(download["continue-on-error"], true);
+  assert.equal(reuse.if, "steps.download-cache.outcome == 'success'");
+  assert.equal(reuse["continue-on-error"], true);
+  assert.match(reuse.run, /macos-runner-runtime\.mjs install/);
+  assert.equal(jobs.build.steps.find(step => step.run?.startsWith("pnpm install")).if,
+    "steps.reuse-cache.outcome != 'success'");
+  assert.ok(jobs.verify_linux_controller.steps.some(step => step.run?.includes("macos-runner-runtime.mjs install")));
+});
+
 for (const [path, job] of [[".github/workflows/docker.yml", "build-and-push"], [".github/workflows/docker-merge-group.yml", "build"]]) {
   test(`${path} includes the native runtime in the source image and merge-queue image`, () => {
     const workflow = YAML.parse(read(path));

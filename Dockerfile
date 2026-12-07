@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.20
-FROM node:24-trixie-slim AS base
+FROM node:24.23.0-trixie-slim@sha256:83079001d4ca6bf276035aa1c7b819b9542fc87a858a4fdc52ccc014bbf92143 AS base
 ARG USER_UID=1000
 ARG USER_GID=1000
 RUN apt-get update \
@@ -357,31 +357,35 @@ FROM base AS runner-provider-pack
 # production can copy them as a layer that stays identical between commits.
 # Normalized mtimes keep that layer's bytes identical when this stage reruns.
 RUN --mount=type=bind,from=runner-artifacts,target=/runner-artifacts \
-  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport \
-  && if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
-    cp -a /runner-artifacts/provider-pack/. /provider-pack/ \
-      && cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json /provider-pack-transport/; \
+  set -eu; \
+  mkdir -p /provider-pack /provider-pack-large /provider-pack-transport /provider-pack-stable-transport; \
+  cd /provider-pack-transport; \
+  if [ -f /runner-artifacts/provider-pack/provider-pack.json ]; then \
+    cp -a /runner-artifacts/provider-pack/. /provider-pack/; \
+    cp -a /runner-artifacts/provider-pack.archives /runner-artifacts/provider-pack.archive.json .; \
+    mkdir -p /provider-pack-stable-transport/provider-pack.archives; \
+    node -e 'for (const [index, file] of require("./provider-pack.archive.json").files.entries()) if (!file.path.startsWith("dist/")) console.log(index)' > /tmp/stable-archives; \
+    while read -r index; do mv "provider-pack.archives/$index.tar.zst" /provider-pack-stable-transport/provider-pack.archives/; done < /tmp/stable-archives; \
+    rm /tmp/stable-archives; \
   else \
     echo "Skipping remote provider pack: supply a full PAPERCLIP_BUILD_COMMIT to enable remote OpenCode/ACPX execution"; \
-  fi \
-  && cd /provider-pack \
-  && find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; \
-  && find /provider-pack-large -exec touch -h -d @0 {} +
+  fi; \
+  cd /provider-pack; \
+  find . -type f -size +1048575c -exec sh -c 'mkdir -p "/provider-pack-large/$(dirname "$1")" && mv "$1" "/provider-pack-large/$1"' _ {} \; ; \
+  find /provider-pack-large /provider-pack-stable-transport -exec touch -h -d @0 {} +
 
 FROM base AS production
 ARG USER_UID=1000
 ARG USER_GID=1000
-# Refreshes the tool layer below when it changes (CI stamps an ISO week, so
-# the @latest CLI tools advance weekly). Without it the cached layer would
-# freeze the tools until an unrelated cache bust.
-ARG CLI_TOOLS_CACHE_EPOCH=""
 WORKDIR /app
-# Tool and OS layer BEFORE the app copy: it references nothing from /app, and
-# the app copy changes on every commit — ordered the other way around, this
-# (the single most expensive layer: four CLI toolchains + apt, per arch) can
-# never hit the layer cache and rebuilds on every build.
-RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
-  && npm install --global --omit=dev @anthropic-ai/claude-code@latest @openai/codex@latest opencode-ai @google/gemini-cli@latest @moonshot-ai/kimi-code@latest \
+# Keep the tools ahead of changing application files. Update CLI pins here
+# when a new version is ready for the release image.
+RUN npm install --global --omit=dev \
+    @anthropic-ai/claude-code@2.1.336 \
+    @openai/codex@0.174.0 \
+    opencode-ai@1.19.6 \
+    @google/gemini-cli@0.72.0 \
+    @moonshot-ai/kimi-code@2.9.0 \
   && apt-get update \
   && apt-get install -y --no-install-recommends openssh-client jq just \
   && rm -rf /var/lib/apt/lists/* \
@@ -411,6 +415,7 @@ COPY --chown=node:node --exclude=node_modules --from=build /app /app
 # per-commit /app layer above; then the small per-commit remainder of the pack.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/
 COPY --chown=0:0 --from=runner-provider-pack /provider-pack /opt/paperclip-runner/provider-pack
+COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-stable-transport/ /opt/paperclip-runner/
 COPY --from=runner-provider-pack /provider-pack-transport/ /opt/paperclip-runner/
 ARG PAPERCLIP_BUILD_COMMIT=""
 ARG PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=""

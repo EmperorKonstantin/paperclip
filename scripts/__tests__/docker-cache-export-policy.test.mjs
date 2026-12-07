@@ -45,30 +45,26 @@ test("isCacheableInputPath matches all Dockerfile cacheable inputs and ignores a
   }
 });
 
-test("computeBuildcacheKey is deterministic, order-independent, and sensitive to epoch and file bytes", () => {
+test("computeBuildcacheKey is deterministic, order-independent, and sensitive to Dockerfile and lockfile bytes", () => {
   const k1 = computeBuildcacheKey({
-    toolsEpoch: "2026-W48",
     files: [
       { path: "pnpm-lock.yaml", content: "lock-v1" },
       { path: "Dockerfile", content: "FROM node:24" },
     ],
   });
   const k2 = computeBuildcacheKey({
-    toolsEpoch: "2026-W48",
     files: [
       { path: "Dockerfile", content: "FROM node:24" },
       { path: "./pnpm-lock.yaml", content: "lock-v1" },
     ],
   });
-  const kWeekRollover = computeBuildcacheKey({
-    toolsEpoch: "2026-W49",
+  const kDockerfileChanged = computeBuildcacheKey({
     files: [
-      { path: "Dockerfile", content: "FROM node:24" },
+      { path: "Dockerfile", content: "FROM node:25" },
       { path: "pnpm-lock.yaml", content: "lock-v1" },
     ],
   });
   const kContentChanged = computeBuildcacheKey({
-    toolsEpoch: "2026-W48",
     files: [
       { path: "Dockerfile", content: "FROM node:24" },
       { path: "pnpm-lock.yaml", content: "lock-v2" },
@@ -77,10 +73,9 @@ test("computeBuildcacheKey is deterministic, order-independent, and sensitive to
 
   assert.match(k1, /^[0-9a-f]{64}$/);
   assert.equal(k1, k2);
-  assert.notEqual(k1, kWeekRollover);
+  assert.notEqual(k1, kDockerfileChanged);
   assert.notEqual(k1, kContentChanged);
-  assert.equal(computeBuildcacheKey({ toolsEpoch: "invalid", files: [{ path: "Dockerfile", content: "x" }] }), null);
-  assert.equal(computeBuildcacheKey({ toolsEpoch: "2026-W48", files: [] }), null);
+  assert.equal(computeBuildcacheKey({ files: [] }), null);
 });
 
 test("extractBuildcacheKeyFromInspectJson reads multi-arch and single-arch OCI labels safely", () => {
@@ -240,15 +235,14 @@ test("docker.yml wires cache export policy and cache key label into Build and pu
 
   const policyStep = steps[policyIdx];
   assert.match(policyStep, /id: cache-policy/);
-  assert.match(policyStep, /CACHE_REF: ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(policyStep, /CACHE_REF: \$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
   assert.match(policyStep, /PLATFORM: \$\{\{ matrix\.platform \}\}/);
   assert.match(policyStep, /RUNNER_IMAGE_MODE: \$\{\{ needs\.runner_image\.outputs\.mode \}\}/);
-  assert.match(policyStep, /TOOLS_EPOCH: \$\{\{ steps\.tools-epoch\.outputs\.epoch \}\}/);
   const runBlock = policyStep.slice(policyStep.indexOf("run:"));
   assert.doesNotMatch(runBlock, /\$\{\{/, "pass workflow expressions via env, not inline in run");
 
   const buildStep = steps[buildIdx];
-  assert.match(buildStep, /cache-from: type=registry,ref=ghcr\.io\/\$\{\{ github\.repository \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
-  assert.match(buildStep, /cache-to: \$\{\{ steps\.cache-policy\.outputs\.cache_to \}\}/);
+  assert.match(buildStep, /cache-from: \|\n\s+type=registry,ref=\$\{\{ env\.IMAGE_REPOSITORY \}\}:buildcache-\$\{\{ matrix\.arch \}\}/);
+  assert.match(buildStep, /cache-to: \$\{\{ .*\|\| steps\.cache-policy\.outputs\.cache_to \}\}/);
   assert.match(buildStep, /\$\{\{ steps\.cache-policy\.outputs\.cache_label \}\}/);
 });

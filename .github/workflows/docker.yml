@@ -276,13 +276,6 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "Stamping build version: ${version:-<none>}"
 
-      # ISO week stamp for the Dockerfile's tool layer: the layer caches
-      # across commits and re-pulls the @latest CLI tools when the week rolls
-      # over, instead of on every build.
-      - name: Compute tool cache epoch
-        id: tools-epoch
-        run: echo "epoch=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
-
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -467,8 +460,8 @@ jobs:
         run: node scripts/docker-image-metadata.mjs
 
       # Skip exporting mode=max registry cache (~2.5-3m after image push) on
-      # master commits when the content-addressed cache key (cacheable inputs +
-      # weekly CLI-tool epoch) matches the last published master image and no
+      # master commits when the content-addressed cache key matches the
+      # last published master image and no
       # intermediate commit edited cacheable inputs. Tag builds stay read-only
       # against :buildcache-<arch> so older release builds never clobber master.
       - name: Compute BuildKit cache export policy
@@ -481,7 +474,6 @@ jobs:
           CACHE_REF: ${{ env.IMAGE_REPOSITORY }}:buildcache-${{ matrix.arch }}
           PLATFORM: ${{ matrix.platform }}
           RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode }}
-          TOOLS_EPOCH: ${{ steps.tools-epoch.outputs.epoch }}
         run: node scripts/docker-cache-export-policy.mjs
 
       # Pre-warm the local Docker daemon with the most recent published master
@@ -513,7 +505,6 @@ jobs:
             PAPERCLIP_BUILD_VERSION=${{ steps.build-version.outputs.version }}
             PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
             PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.macos_runner_runtime.outputs.inputs_digest }}
-            CLI_TOOLS_CACHE_EPOCH=${{ steps.tools-epoch.outputs.epoch }}
             ${{ needs.runner_image.outputs.build_args }}
           build-contexts: ${{ needs.runner_image.outputs.build_contexts }}
           platforms: ${{ matrix.platform }}

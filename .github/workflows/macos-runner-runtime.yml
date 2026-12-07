@@ -42,39 +42,55 @@ jobs:
         with:
           node-version: 24.21.0
           package-manager-cache: false
-      - name: Find an identical runtime from a successful master image build
+      - name: Find an identical runtime from a successful release-branch build
         id: cached
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/macos-runner-runtime-cache.mjs
-      - name: Reuse the verified runtime artifact
-        if: steps.cached.outputs.run_id != ''
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - name: Download the verified runtime artifact
+        id: download-cache
+        if: steps.cached.outputs.artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          name: ${{ steps.cached.outputs.artifact_name }}
+          artifact-ids: ${{ steps.cached.outputs.artifact_id }}
           run-id: ${{ steps.cached.outputs.run_id }}
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/macos-runner-runtime
+          digest-mismatch: error
+          path: ${{ runner.temp }}/cached-macos-runner-runtime
+      - name: Reuse the verified runtime artifact
+        id: reuse-cache
+        if: steps.download-cache.outcome == 'success'
+        continue-on-error: true
+        env:
+          RUNTIME_INPUTS_DIGEST: ${{ steps.cached.outputs.digest }}
+        run: |
+          cache="$RUNNER_TEMP/cached-macos-runner-runtime"
+          test -f "$cache/darwin-arm64.json"
+          test -f "$cache/darwin-arm64.tar.gz"
+          node scripts/macos-runner-runtime.mjs install \
+            "$cache" "$RUNNER_TEMP/verified-macos-runtime" "$GITHUB_SHA" "$RUNTIME_INPUTS_DIGEST"
+          mv "$cache" "$RUNNER_TEMP/macos-runner-runtime"
       - run: pnpm install --frozen-lockfile
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
       - run: pnpm --filter @paperclipai/paperclip-runner build:typescript
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
       - run: pnpm --filter @paperclipai/paperclip-runner build:binary
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
       - name: Build the pinned native provider pack
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
         env:
           PAPERCLIP_RUNNER_SOURCE_REVISION: ${{ github.sha }}
         run: node packages/paperclip-runner/scripts/build-provider-pack.mjs "$RUNNER_TEMP/macos-provider-pack"
       - name: Qualify the actual OpenCode server
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
         env:
           PAPERCLIP_OPENCODE_QUALIFY: "1"
         run: |
           export PAPERCLIP_TEST_OPENCODE_BINARY="$RUNNER_TEMP/macos-provider-pack/node_modules/opencode-ai/bin/opencode.exe"
           node --test packages/paperclip-runner/scripts/qualify-opencode-runtime.test.mjs
       - name: Package the macOS SSH runtime
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
         env:
           RUNTIME_INPUTS_DIGEST: ${{ steps.cached.outputs.digest }}
         run: |
@@ -83,7 +99,7 @@ jobs:
             packages/paperclip-runner/dist/bin/paperclip-runnerd \
             "$GITHUB_SHA" "$RUNNER_TEMP/macos-runner-runtime" "$RUNTIME_INPUTS_DIGEST"
       - name: Verify the unpacked pack with the remote startup verifier
-        if: steps.cached.outputs.run_id == ''
+        if: steps.reuse-cache.outcome != 'success'
         env:
           RUNTIME_INPUTS_DIGEST: ${{ steps.cached.outputs.digest }}
         run: |
