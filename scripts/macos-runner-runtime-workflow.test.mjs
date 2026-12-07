@@ -48,10 +48,33 @@ for (const [path, job] of [[".github/workflows/docker.yml", "build-and-push"], [
     const build = workflow.jobs[job];
     assert.ok([build.needs].flat().includes("macos_runner_runtime"));
     const download = build.steps.find(step => step.name === "Download the native macOS SSH runtime");
-    assert.equal(download.with.name, "${{ needs.macos_runner_runtime.outputs.artifact_name }}");
+    const nativeArtifact = "needs.macos_runner_runtime.outputs.artifact_name";
+    const artifact = job === "build-and-push"
+      ? "needs.cached_macos_runner_runtime.outputs.artifact_name || " + nativeArtifact
+      : nativeArtifact;
+    assert.equal(download.with.name, "${{ " + artifact + " }}");
     assert.equal(download.with.path, "docker/remote-runtimes/");
   });
 }
+
+test("the Untzr release only replaces native execution with a verified identical runtime", () => {
+  const { jobs } = YAML.parse(read(".github/workflows/docker.yml"));
+  const cache = jobs.cached_macos_runner_runtime;
+  assert.equal(cache.if, "github.repository == 'EmperorKonstantin/paperclip' && github.ref == 'refs/heads/untzr'");
+  assert.equal(cache["runs-on"], "ubuntu-latest");
+  assert.deepEqual(cache.permissions, { contents: "read", actions: "read" });
+  assert.match(cache.steps.find(step => step.id === "cached").run, /macos-runner-runtime-cache\.mjs/);
+  const download = cache.steps.find(step => step.id === "download");
+  assert.equal(download.with["digest-mismatch"], "error");
+  assert.equal(download.with["run-id"], "${{ steps.cached.outputs.run_id }}");
+  const verify = cache.steps.find(step => step.id === "verify");
+  assert.equal(verify.if, "steps.download.outcome == 'success'");
+  assert.match(verify.run, /macos-runner-runtime\.mjs install[\s\S]*"\$RUNTIME_INPUTS_DIGEST"/);
+  assert.equal(cache.steps.find(step => step.id === "upload").if, "steps.verify.outcome == 'success'");
+  assert.match(cache.outputs.artifact_name, /steps.upload.outcome == 'success'/);
+  assert.match(jobs.macos_runner_runtime.if, /!needs.cached_macos_runner_runtime.outputs.artifact_name/);
+  assert.match(jobs["build-and-push"].if, /needs.macos_runner_runtime.result == 'success'/);
+});
 
 test("Core installs the additional Mac runtime without replacing the Linux pack contract", () => {
   const docker = read("Dockerfile");
