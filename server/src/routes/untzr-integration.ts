@@ -439,7 +439,10 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     if (retry || row.status === "backlog" || row.status === "todo") await heartbeat.wakeup(row.agent.id, {
       source: "assignment", triggerDetail: "system", reason: "issue_assigned",
       payload: { issueId: body.issueId },
-      contextSnapshot: { issueId: body.issueId, ...(retry ? { executionWorkspaceId: retry.executionWorkspaceId } : {}) },
+      contextSnapshot: { issueId: body.issueId, ...(retry ? {
+        executionWorkspaceId: retry.executionWorkspaceId, forceFreshSession: true,
+      } : {}) },
+      ...(retry ? { manualUserWake: true, allowRunCoalescing: false } : {}),
       idempotencyKey: retry ? handoffKey(body.subject, body.projectId, "correction-retry:" + retry.requestId) : handoffId,
       requestedByActorType: "user", requestedByActorId: scope.userId,
     });

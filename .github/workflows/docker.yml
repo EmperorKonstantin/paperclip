@@ -34,65 +34,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  cached_macos_runner_runtime:
-    name: Verify cached macOS runtime for the Untzr release
-    if: github.repository == 'EmperorKonstantin/paperclip' && github.ref == 'refs/heads/untzr'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      artifact_name: ${{ steps.upload.outcome == 'success' && steps.cached.outputs.artifact_name || '' }}
-      inputs_digest: ${{ steps.upload.outcome == 'success' && steps.cached.outputs.digest || '' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: 24
-      - name: Find an identical runtime from a successful release-branch build
-        id: cached
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/macos-runner-runtime-cache.mjs
-      - name: Download the verified runtime artifact
-        id: download
-        if: steps.cached.outputs.artifact_id != ''
-        continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          artifact-ids: ${{ steps.cached.outputs.artifact_id }}
-          run-id: ${{ steps.cached.outputs.run_id }}
-          github-token: ${{ github.token }}
-          digest-mismatch: error
-          path: ${{ runner.temp }}/cached-macos-runner-runtime
-      - name: Verify the runtime with the existing Linux installer
-        id: verify
-        if: steps.download.outcome == 'success'
-        continue-on-error: true
-        env:
-          RUNTIME_INPUTS_DIGEST: ${{ steps.cached.outputs.digest }}
-        run: |
-          cache="$RUNNER_TEMP/cached-macos-runner-runtime"
-          test -f "$cache/darwin-arm64.json"
-          test -f "$cache/darwin-arm64.tar.gz"
-          node scripts/macos-runner-runtime.mjs install \
-            "$cache" "$RUNNER_TEMP/verified-macos-runtime" "$GITHUB_SHA" "$RUNTIME_INPUTS_DIGEST"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        id: upload
-        if: steps.verify.outcome == 'success'
-        continue-on-error: true
-        with:
-          name: ${{ steps.cached.outputs.artifact_name }}
-          path: ${{ runner.temp }}/cached-macos-runner-runtime/
-          if-no-files-found: error
-          retention-days: 7
-
   macos_runner_runtime:
-    needs: cached_macos_runner_runtime
-    if: ${{ !cancelled() && !needs.cached_macos_runner_runtime.outputs.artifact_name }}
+    # The Untzr fork ships Linux images for its private Linux deployment.
+    if: github.repository != 'EmperorKonstantin/paperclip'
     uses: ./.github/workflows/macos-runner-runtime.yml
     permissions:
       contents: read
@@ -265,8 +209,8 @@ jobs:
   # digest; `merge` assembles the manifest list. Both architectures remain
   # available to self-hosted installations and downstream image composers.
   build-and-push:
-    needs: [reuse_canary_image, runner_image, cached_macos_runner_runtime, macos_runner_runtime]
-    if: ${{ !cancelled() && ((needs.cached_macos_runner_runtime.outputs.artifact_name && needs.cached_macos_runner_runtime.result == 'success') || needs.macos_runner_runtime.result == 'success') && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
+    needs: [reuse_canary_image, runner_image, macos_runner_runtime]
+    if: ${{ !cancelled() && (github.repository == 'EmperorKonstantin/paperclip' || needs.macos_runner_runtime.result == 'success') && (needs.reuse_canary_image.result == 'skipped' || (needs.reuse_canary_image.result == 'success' && needs.reuse_canary_image.outputs.reused == 'false')) }}
     strategy:
       # Independent legs: one architecture failing should still publish
       # nothing, but it must not also hide the other's logs behind a
@@ -303,9 +247,10 @@ jobs:
           filter: blob:none
 
       - name: Download the native macOS SSH runtime
+        if: github.repository != 'EmperorKonstantin/paperclip'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: ${{ needs.cached_macos_runner_runtime.outputs.artifact_name || needs.macos_runner_runtime.outputs.artifact_name }}
+          name: ${{ needs.macos_runner_runtime.outputs.artifact_name }}
           path: docker/remote-runtimes/
 
       # `.git` is dockerignored, so a running image cannot derive its own
@@ -530,7 +475,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           # The Docker build makes its own Runner when the resolver is skipped.
           RUNNER_IMAGE_MODE: ${{ needs.runner_image.outputs.mode || 'inline' }}
-          RUNTIME_INPUTS_DIGEST: ${{ needs.cached_macos_runner_runtime.outputs.inputs_digest || needs.macos_runner_runtime.outputs.inputs_digest }}
+          RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
         run: node scripts/docker-cache-export-policy.mjs
 
       # Pull unchanged layers in parallel with Buildx so the exact-digest PID
@@ -564,7 +509,7 @@ jobs:
           build-args: |
             PAPERCLIP_BUILD_VERSION=${{ steps.build-version.outputs.version }}
             PAPERCLIP_BUILD_COMMIT=${{ github.sha }}
-            PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.cached_macos_runner_runtime.outputs.inputs_digest || needs.macos_runner_runtime.outputs.inputs_digest }}
+            PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.macos_runner_runtime.outputs.inputs_digest }}
             ${{ needs.runner_image.outputs.build_args }}
           build-contexts: ${{ needs.runner_image.outputs.build_contexts }}
           platforms: ${{ matrix.platform }}
