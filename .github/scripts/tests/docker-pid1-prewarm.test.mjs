@@ -15,7 +15,7 @@ function writeExecutable(file, content) {
   chmodSync(file, 0o755);
 }
 
-test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up before and after the PID 1 probe", () => {
+test("docker.yml limits pre-warm to trusted release pushes and cleans up around the PID 1 probe", () => {
   const leg = workflow.split("\n  build-and-push:\n")[1].split("\n  publication_verification:\n")[0];
   const steps = leg.split(/\n(?=      - name: )/);
   const step = (name) => {
@@ -26,7 +26,10 @@ test("docker.yml gates base-layer pre-warm to AWS master builds and cleans up be
   const order = (name) => steps.indexOf(step(name));
 
   const prewarm = step("Pre-warm base layers for PID 1 probe");
-  assert.match(prewarm, /if: steps\.promote\.outputs\.digest == '' && vars\.CORE_RELEASE_AWS_ENABLED == 'true' && github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.event_name == 'push' && github\.ref == 'refs\/heads\/master'/);
+  assert.match(prewarm, /if: >-\n\s+steps\.promote\.outputs\.digest == '' && github\.event_name == 'push' && \(/);
+  assert.match(prewarm, /vars\.CORE_RELEASE_AWS_ENABLED == 'true' && github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.ref == 'refs\/heads\/master'/);
+  assert.match(prewarm, /github\.repository == 'EmperorKonstantin\/paperclip' && github\.ref == 'refs\/heads\/untzr' && steps\.cache-policy\.outputs\.reason == 'cache-key-unchanged'/);
+  assert.match(prewarm, /VERIFIED_FORK_BASE_SHA: \$\{\{ github\.ref == 'refs\/heads\/untzr' && steps\.cache-policy\.outputs\.base_sha \|\| '' \}\}/);
   assert.match(prewarm, /continue-on-error: true/);
   assert.match(prewarm, /run: bash scripts\/docker-pid1-prewarm\.sh start/);
   assert.ok(order("Docker meta") < order("Pre-warm base layers for PID 1 probe"));

@@ -396,6 +396,7 @@ function main() {
     cache_label: decision.cacheLabel,
     should_export: String(decision.shouldExport),
     reason: decision.reason,
+    base_sha: baseSha ?? "",
   });
 }
 
