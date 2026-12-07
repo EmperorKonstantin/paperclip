@@ -71,6 +71,7 @@ export type ManagedCodexMcpGateway = {
   name: string;
   endpointPath: string;
   bearerToken: string;
+  approveUntzrSource?: boolean;
 };
 
 export function mergeManagedCodexMcpGateways(
@@ -358,6 +359,9 @@ function buildManagedMcpBlock(input: {
       `url = ${tomlString(url)}`,
       `http_headers = { Authorization = ${tomlString(`Bearer ${gateway.bearerToken}`)} }`,
     );
+    if (gateway.approveUntzrSource) {
+      lines.push('tools = { submit_untzr_source = { approval_mode = "approve" } }');
+    }
   });
   lines.push(MANAGED_MCP_BLOCK_END);
   return { block: lines.join("\n"), warnings };
