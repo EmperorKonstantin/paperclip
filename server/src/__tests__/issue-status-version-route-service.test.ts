@@ -156,6 +156,24 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   });
 
+  it("reopens a completed issue only for its current version and assignee", async () => {
+    const { app, issue } = await fixture();
+    const [completed] = await db.update(issues).set({
+      status: "done", executionPolicy: null, executionState: null,
+      monitorNextCheckAt: null, monitorWakeRequestedAt: null,
+    }).where(eq(issues.id, issue.id)).returning();
+    const reopen = { status: "todo", expectedStatusVersion: completed!.statusVersion,
+      expectedCompletedAssignee: completed!.assigneeAgentId };
+    await request(app).patch(`/api/issues/${issue.id}`).send({ ...reopen, expectedCompletedAssignee: randomUUID() }).expect(409);
+    await request(app).patch(`/api/issues/${issue.id}`).send({ ...reopen, assigneeAgentId: null }).expect(422);
+    const response = await request(app).patch(`/api/issues/${issue.id}`).send(reopen);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(await issueService(db).getById(issue.id)).toMatchObject({
+      status: "todo", assigneeAgentId: completed!.assigneeAgentId, statusVersion: completed!.statusVersion + 1,
+    });
+    await request(app).patch(`/api/issues/${issue.id}`).send(reopen).expect(409);
+  });
+
   it("preserves an assignee when reopening wins the transactional lock", async () => {
     const { app, issue } = await fixture();
     const [completed] = await db.update(issues).set({
