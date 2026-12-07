@@ -19,12 +19,12 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const send = (result: unknown) => res.json({ jsonrpc: "2.0", id, result });
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
-    const definitions = projectToolDefinitions(context.issue.workMode, true);
     const sourceAvailable = Boolean(context.issue.untzrExecution && context.issue.workMode === "standard");
-    if (sourceAvailable) {
-      definitions.push(untzrSourceToolDefinition);
-      if (workspaceCommandSandboxAvailable()) definitions.push(untzrLocalCheckToolDefinition);
-    }
+    const definitions = [
+      ...projectToolDefinitions(context.issue.workMode, true),
+      ...(sourceAvailable ? [untzrSourceToolDefinition] : []),
+      ...(sourceAvailable && workspaceCommandSandboxAvailable() ? [untzrLocalCheckToolDefinition] : []),
+    ];
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {

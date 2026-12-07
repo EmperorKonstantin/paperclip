@@ -16908,11 +16908,11 @@ async function createRunnerdBackendWithinSessionClaim(
     : null;
   const publication = execution?.execution.publication;
   const projectToolchains = execution && publication && input.execution.workspace.cwd
-    ? await timeController("untzr_toolchains", () => prepareUntzrProjectToolchains({
+    ? await prepareUntzrProjectToolchains({
         cwd: input.execution.workspace.cwd!, commit: publication.startingCommit,
         companyId: execution.execution.companyId, projectId: execution.execution.projectId,
         signal: input.executionContext?.signal,
-      }))
+      })
     : null;
   const runnerEnvironment = { ...preparedEnvironment.value, ...projectToolchains?.environment };
   const assignedMcpTools = preparedAssignedMcp.value;

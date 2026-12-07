@@ -851,9 +851,9 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         ? await readUntzrIssueExecution(db, agent.companyId, issueId) : null;
       const start = untzr?.execution.publication?.startingCommit;
       const projectTools = start && untzr && executionWorkspace.cwd
-        ? await measureRunPhase("execution.untzr_toolchains", () => prepareUntzrProjectToolchains({
+        ? await prepareUntzrProjectToolchains({
             cwd: executionWorkspace.cwd!, commit: start, companyId: agent.companyId, projectId: untzr.execution.projectId,
-          }))
+          })
         : null;
       const adapterConfig = projectTools
         ? { ...runtimeConfig, env: { ...parseObject(runtimeConfig.env), ...projectTools.environment } }
