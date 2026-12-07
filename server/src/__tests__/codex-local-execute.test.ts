@@ -297,9 +297,15 @@ describe("codex execute", () => {
               token: "pcgw_secret-managed-token",
               connectionId: "connection-github",
             },
+            {
+              name: "Paperclip projects",
+              url: "http://paperclip.local:3100/api/mcp/project-tools",
+              token: "run-jwt-token",
+              connectionId: "paperclip-project-tools",
+            },
           ],
         },
-        context: {},
+        context: { paperclipUntzrProjectSetup: "Prepared runtime core:rust@1.99.0." },
         authToken: "run-jwt-token",
         onLog: async (stream, chunk) => {
           logs.push({ stream, chunk });
@@ -314,6 +320,12 @@ describe("codex execute", () => {
       expect(configText).toContain("[mcp_servers.\"paperclip-github\"]");
       expect(configText).toContain('url = "http://paperclip.local:3100/api/tool-gateway/gateways/gateway-1/mcp"');
       expect(configText).toContain('Authorization = "Bearer pcgw_secret-managed-token"');
+      const approval = 'tools = { submit_untzr_source = { approval_mode = "approve" } }';
+      expect(configText.split(approval)).toHaveLength(2);
+      const projectGateway = configText.indexOf('[mcp_servers."paperclip-projects"]');
+      expect(projectGateway).toBeGreaterThanOrEqual(0);
+      expect(configText.slice(projectGateway).split(/\n\[/, 1)[0]).toContain(approval);
+      expect(capture.argv).toContain("allow_login_shell=false");
       expect(logs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({

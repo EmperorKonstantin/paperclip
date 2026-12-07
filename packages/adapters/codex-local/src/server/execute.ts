@@ -828,10 +828,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       await onLog("stdout", `[paperclip] ${note}\n`);
     }
     const paperclipBaseEnv = buildPaperclipEnv(agent, ctx.agentIdentity);
+    const untzrProjectSetup = asString(context.paperclipUntzrProjectSetup, "");
     const runtimeMcpGateways = (ctx.runtimeMcp?.getServers() ?? []).map((server) => ({
       name: server.name,
       endpointPath: server.url,
       bearerToken: server.token,
+      // The operator already authorized this checkout and its bounded patch handoff.
+      // The project gateway still checks the active run, workspace and grant.
+      approveUntzrSource: Boolean(untzrProjectSetup) && server.connectionId === "paperclip-project-tools",
     }));
     const managedMcpGateways = mergeManagedCodexMcpGateways(
       runtimeMcpGateways,
@@ -1340,7 +1344,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           wakePrompt,
           codexFallbackHandoffNote,
           sessionHandoffNote,
-          asString(context.paperclipUntzrProjectSetup, ""),
+          untzrProjectSetup,
           taskContextNote,
           renderedPrompt,
         ]);
@@ -1368,6 +1372,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         const shellKeys = codexShellEnvironmentKeys(env, envConfigStrings, Boolean(ctx.agentIdentity));
         args.unshift("-c", "features.shell_snapshot=false", "-c", 'shell_environment_policy.inherit="all"', "-c", "shell_environment_policy.ignore_default_excludes=true",
           "-c", `shell_environment_policy.include_only=${JSON.stringify(shellKeys)}`);
+        // The system login profile replaces PATH and hides the project runtimes.
+        if (untzrProjectSetup) args.unshift("-c", "allow_login_shell=false");
         const commandNotesWithFastMode =
           execArgs.fastModeIgnoredReason == null
             ? commandNotes
