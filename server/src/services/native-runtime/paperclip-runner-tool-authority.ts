@@ -68,6 +68,7 @@ import { openRunnerApiWorkspaceFile } from "./runner-api-files.js";
 import { basename } from "node:path";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { getStorageService } from "../../storage/index.js";
+import { submitUntzrSource } from "../untzr-source-handoff.js";
 import type { StorageService } from "../../storage/types.js";
 import { assetService } from "../assets.js";
 import { canActorReadAssetContent } from "../asset-content-access.js";
@@ -477,7 +478,9 @@ export class PaperclipRunnerToolAuthority {
     definitions.push(READ_CHAT_ATTACHMENT_TOOL_DEFINITION);
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
-    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
+    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled),
+      untzrSource: !this.binding.firstPartyOnly && !this.binding.nativeReview && !this.binding.museRuntime &&
+        this.binding.executionTargetKind !== "remote" && !!this.binding.workspaceRoot, mode: workMode }));
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
     if (!this.binding.firstPartyOnly && this.binding.assignedMcpTools) definitions.push(READ_TOOL_RESULT_DEFINITION);
@@ -737,6 +740,7 @@ export class PaperclipRunnerToolAuthority {
       const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
       if (!parsed.success) return { outcome: "failed", code: "runner_bridge_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
       const input = parsed.data as Record<string, any>;
+      if (call.tool === "submit_untzr_source") return submitUntzrSource(this.db, this.binding, input, this.binding.storage);
       if (call.tool.startsWith("workspace_")) {
         const authorize = async () => { const current = await this.#boundContext({ tool: call.tool });
           if (current.actor.adapterConfig?.dotWorkspaceAccess !== true) throw forbidden("Dot workspace access was disabled");

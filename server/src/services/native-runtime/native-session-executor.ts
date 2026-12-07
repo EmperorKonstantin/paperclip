@@ -1,3 +1,5 @@
+import { prepareUntzrProjectToolchains } from "./untzr-project-toolchains.js";
+import { readUntzrIssueExecution } from "../untzr-execution.js";
 import { rejectUnattendedInteraction } from "../unattended-issue.js";
 import { currentControllerProcess } from "../controller-process-identity.js";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -16901,7 +16903,18 @@ async function createRunnerdBackendWithinSessionClaim(
   if (preparedEnvironment.status === "rejected") throw preparedEnvironment.reason;
   if (preparedAssignedMcp.status === "rejected") throw preparedAssignedMcp.reason;
   if (preparedPluginTaskOwner.status === "rejected") throw preparedPluginTaskOwner.reason;
-  const runnerEnvironment = preparedEnvironment.value;
+  const execution = !remoteTarget && input.execution.workspace.cwd
+    ? await readUntzrIssueExecution(input.db, input.execution.binding.companyId, input.execution.binding.issueId)
+    : null;
+  const publication = execution?.execution.publication;
+  const projectToolchains = execution && publication && input.execution.workspace.cwd
+    ? await timeController("untzr_toolchains", () => prepareUntzrProjectToolchains({
+        cwd: input.execution.workspace.cwd!, commit: publication.startingCommit,
+        companyId: execution.execution.companyId, projectId: execution.execution.projectId,
+        signal: input.executionContext?.signal,
+      }))
+    : null;
+  const runnerEnvironment = { ...preparedEnvironment.value, ...projectToolchains?.environment };
   const assignedMcpTools = preparedAssignedMcp.value;
   const dotAttachmentActor = input.execution.schema === "paperclip.native-execution-input.v6"
     ? await input.db.select({ config: agents.adapterConfig }).from(agents).where(and(

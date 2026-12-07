@@ -1,3 +1,5 @@
+import { prepareUntzrProjectToolchains } from "../native-runtime/untzr-project-toolchains.js";
+import { readUntzrIssueExecution } from "../untzr-execution.js";
 import { assertNoUnattendedInputRequest } from "../unattended-issue.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
 import { readContextCompactionRequest } from "../context-compaction.js";
@@ -845,6 +847,18 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             }
           : {}),
       };
+      const untzr = issueId && executionTarget?.kind !== "remote" && executionWorkspace.cwd
+        ? await readUntzrIssueExecution(db, agent.companyId, issueId) : null;
+      const start = untzr?.execution.publication?.startingCommit;
+      const projectTools = start && untzr && executionWorkspace.cwd
+        ? await measureRunPhase("execution.untzr_toolchains", () => prepareUntzrProjectToolchains({
+            cwd: executionWorkspace.cwd!, commit: start, companyId: agent.companyId, projectId: untzr.execution.projectId,
+          }))
+        : null;
+      const adapterConfig = projectTools
+        ? { ...runtimeConfig, env: { ...parseObject(runtimeConfig.env), ...projectTools.environment } }
+        : runtimeConfig;
+      if (projectTools) adapterContext.paperclipUntzrProjectSetup = projectTools.instructions;
       const runtimeTools = createAdapterRuntimeToolAccess({
         agentId: agent.id,
         companyId: agent.companyId,
@@ -888,7 +902,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         db,
         agent,
         runId: run.id,
-        config: runtimeConfig,
+        config: adapterConfig,
         projectId: issueRef?.projectId ?? null,
         issueId: issueRef?.id ?? null,
       }));
@@ -906,11 +920,11 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runId: run.id,
               agent,
               runtime: runtimeForAdapter,
-              config: runtimeConfig,
+              config: adapterConfig,
               context: adapterContext,
               executionContinuation: executionContinuation ?? null,
               runtimeCommandSpec:
-                adapter.getRuntimeCommandSpec?.(runtimeConfig) ?? null,
+                adapter.getRuntimeCommandSpec?.(adapterConfig) ?? null,
               executionTarget,
               executionTransport: remoteExecution
                 ? {

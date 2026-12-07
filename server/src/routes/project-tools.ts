@@ -5,9 +5,11 @@ import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
+import type { StorageService } from "../storage/types.js";
+import { submitUntzrSource, UNTZR_SOURCE_TOOL, untzrSourceToolDefinition } from "../services/untzr-source-handoff.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
-export function projectToolRoutes(db: Db) {
+export function projectToolRoutes(db: Db, storage?: StorageService) {
   const router = Router();
   router.post("/mcp/project-tools", async (req, res) => {
     const context = await projectToolContext(db, req.actor);
@@ -17,10 +19,18 @@ export function projectToolRoutes(db: Db) {
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
     const definitions = projectToolDefinitions(context.issue.workMode, true);
+    const sourceAvailable = Boolean(context.issue.untzrExecution && context.issue.workMode === "standard");
+    if (sourceAvailable) definitions.push(untzrSourceToolDefinition);
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
+      if (params.name === UNTZR_SOURCE_TOOL) {
+        const result = await submitUntzrSource(db, {
+          companyId: context.run.companyId, issueId: context.issue.id, agentId: context.run.agentId, runId: context.run.id,
+        }, params.arguments, storage);
+        return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      }
       const apiUrl = process.env.PAPERCLIP_API_URL;
       if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
       const result = await callProjectTool({
