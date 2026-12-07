@@ -378,6 +378,10 @@ jobs:
           FORCE_FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
           CI_INCREMENTAL_MODE: ${{ vars.CI_INCREMENTAL_MODE || 'enabled' }}
           STACK_JSON: ${{ toJSON(github.event.pull_request.stack) }}
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          EVENT_BASE_REPOSITORY_ID: ${{ github.event.pull_request.base.repo.id }}
+          EVENT_HEAD_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           EVENT_MERGE_SHA: ${{ github.sha }}
         run: |
@@ -385,20 +389,36 @@ jobs:
           fallback() { echo 'plan=' >> "$GITHUB_OUTPUT"; exit 0; }
           [[ "$FULL_CI" == 'true' ]] || fallback
           [[ "$EVENT_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$EVENT_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] || fallback
-          trusted="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" || fallback
-          [[ "$trusted" =~ ^[0-9a-f]{40}$ ]] || fallback
           directory="$(mktemp -d)"
           trap 'rm -rf "$directory"' EXIT
-          for file in .github/scripts/ci-plan.mjs .github/scripts/ci-inputs.mjs .github/scripts/ci-diff.mjs .github/ci-task-matrix.json turbo.json; do
-            gh api -H 'Accept: application/vnd.github.raw+json' \
-              "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
-              > "$directory/${file##*/}" || fallback
-          done
-          # Read the exact tested merge and both parents. The event's base SHA can
-          # lag behind its actual first parent. A bare tree diff has no API file cap.
+          # Bare Git objects let us compare both complete trees without checking
+          # out the PR or running its code on the routing job.
           git init --bare "$directory/repository.git" >/dev/null || fallback
-          git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=2 \
-            https://github.com/paperclipai/paperclip.git "$EVENT_MERGE_SHA" || fallback
+          files=(.github/scripts/ci-plan.mjs .github/scripts/ci-inputs.mjs .github/scripts/ci-diff.mjs .github/ci-task-matrix.json turbo.json)
+          if [[ "${GITHUB_REPOSITORY:-}" == 'EmperorKonstantin/paperclip' ]]; then
+            [[ "${GITHUB_REPOSITORY_ID:-}" == '1471406865' &&
+              "${EVENT_HEAD_REPOSITORY_ID:-}" == '1471406865' &&
+              "${EVENT_BASE_REPOSITORY_ID:-}" == '1471406865' &&
+              "${PR_BASE_REF:-}" == 'untzr' && "${EVENT_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fallback
+            git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=2 \
+              https://github.com/EmperorKonstantin/paperclip.git "$EVENT_MERGE_SHA" || fallback
+            parents="$(git -C "$directory/repository.git" --no-replace-objects show -s --format=%P "$EVENT_MERGE_SHA")" || fallback
+            [[ "$parents" == "$EVENT_BASE_SHA $EVENT_HEAD_SHA" ]] || fallback
+            for file in "${files[@]}"; do
+              git -C "$directory/repository.git" --no-replace-objects show "$EVENT_BASE_SHA:$file" \
+                > "$directory/${file##*/}" || fallback
+            done
+          else
+            trusted="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" || fallback
+            [[ "$trusted" =~ ^[0-9a-f]{40}$ ]] || fallback
+            for file in "${files[@]}"; do
+              gh api -H 'Accept: application/vnd.github.raw+json' \
+                "/repos/paperclipai/paperclip/contents/$file?ref=$trusted" \
+                > "$directory/${file##*/}" || fallback
+            done
+            git -C "$directory/repository.git" fetch --quiet --no-tags --filter=blob:none --depth=2 \
+              https://github.com/paperclipai/paperclip.git "$EVENT_MERGE_SHA" || fallback
+          fi
           if [[ "$PROFILE_CI" == 'true' || "$FORCE_FULL_CI" == 'true' ]]; then
             export CI_FORCE_REASON='Full suite requested by label'
           elif [[ "$STACK_JSON" != 'null' && -n "$STACK_JSON" ]]; then

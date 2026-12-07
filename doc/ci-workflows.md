@@ -369,6 +369,17 @@ Honeycomb. For a full wall-clock profile of all main PR CI jobs, add `profile-ci
 See [CI profiling](ci-profiling.md) for the Honeycomb waterfall, coverage,
 operator setup, and activation requirements.
 
+### Untzr fork
+
+Same-repository PRs targeting the fork's `untzr` release branch use the
+fork's read-only reusable workflow on GitHub-hosted runners. Its routing job
+loads the planner from the event's exact base tree and validates both parents
+of the tested merge. A missing or mismatched snapshot selects the full suite.
+PRs from other repositories still use the upstream workflow. The fork runs
+up to eight general test jobs at once and divides the complete browser suite
+across six shards when it is selected. The `full-ci` label still requests
+the complete suite.
+
 ## PR Vitest retry
 
 PR CI retries a failing Vitest case once, so a single contention flake does not
