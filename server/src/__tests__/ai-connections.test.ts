@@ -554,9 +554,18 @@ describe("managed AI connections", () => {
       for (const invalid of ["../source.patch", "large.patch"]) {
         expect((await retryHandoff(invalid).expect(200)).body.result.isError).toBe(true);
       }
+      const finish = (revisionId: string, sha256: string) => request(uploads).post("/mcp/project-tools")
+        .set("Authorization", "Bearer " + signed(retryRun.id))
+        .send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "finish_untzr_implementation", arguments: { revisionId, sha256 } } });
+      expect((await finish(attributed, sha256).expect(200)).body.result.isError).toBe(true);
       const submission = (await retryHandoff("source.patch").expect(200)).body.result.structuredContent;
       expect(submission).toMatchObject({ runId: retryRun.id, sha256: createHash("sha256").update(patchBytes).digest("hex"), startingCommit });
       expect((await retryHandoff("source.patch").expect(200)).body.result.structuredContent).toEqual(submission);
+      expect((await finish(submission.revisionId, "a".repeat(64)).expect(200)).body.result.isError).toBe(true);
+      const finished = (await finish(submission.revisionId, submission.sha256).expect(200)).body.result;
+      expect(finished.isError, finished.content?.[0]?.text).not.toBe(true);
+      expect(finished.structuredContent)
+        .toMatchObject({ issueId: issue.id, runId: retryRun.id, status: "done", sha256: submission.sha256 });
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, retryRun.id));
       const integrationKey = "fixture-untzr-integration-key-123456";
       const previousIntegrationKey = process.env.PAPERCLIP_UNTZR_INTEGRATION_KEY_SHA256;

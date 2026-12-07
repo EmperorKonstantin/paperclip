@@ -7,7 +7,7 @@ import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 import { workspaceCommandSandboxAvailable } from "../services/native-runtime/runner-bridge-tools.js";
-import { runUntzrLocalCheck, submitUntzrSource, UNTZR_SOURCE_TOOL, untzrLocalCheckToolDefinition, untzrSourceToolDefinition } from "../services/untzr-source-handoff.js";
+import { finishUntzrImplementation, runUntzrLocalCheck, submitUntzrSource, UNTZR_FINISH_TOOL, UNTZR_SOURCE_TOOL, untzrFinishToolDefinition, untzrLocalCheckToolDefinition, untzrSourceToolDefinition } from "../services/untzr-source-handoff.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db, storage?: StorageService) {
@@ -22,20 +22,22 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const sourceAvailable = Boolean(context.issue.untzrExecution && context.issue.workMode === "standard");
     const definitions = [
       ...projectToolDefinitions(context.issue.workMode, true),
-      ...(sourceAvailable ? [untzrSourceToolDefinition] : []),
+      ...(sourceAvailable ? [untzrSourceToolDefinition, untzrFinishToolDefinition] : []),
       ...(sourceAvailable && workspaceCommandSandboxAvailable() ? [untzrLocalCheckToolDefinition] : []),
     ];
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
-      if (params.name === UNTZR_SOURCE_TOOL || params.name === untzrLocalCheckToolDefinition.name) {
+      if ([UNTZR_SOURCE_TOOL, UNTZR_FINISH_TOOL, untzrLocalCheckToolDefinition.name].includes(params.name)) {
         const binding = {
           companyId: context.run.companyId, issueId: context.issue.id, agentId: context.run.agentId, runId: context.run.id,
         };
         const result = params.name === UNTZR_SOURCE_TOOL
           ? await submitUntzrSource(db, binding, params.arguments, storage)
-          : await runUntzrLocalCheck(db, binding, params.arguments);
+          : params.name === UNTZR_FINISH_TOOL
+            ? await finishUntzrImplementation(db, binding, params.arguments)
+            : await runUntzrLocalCheck(db, binding, params.arguments);
         return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
       }
       const apiUrl = process.env.PAPERCLIP_API_URL;

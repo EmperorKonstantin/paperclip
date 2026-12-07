@@ -96,8 +96,8 @@ export async function prepareUntzrProjectToolchains(input: {
     ...tools.map(tool => "Prepared runtime " + tool + "."),
     ...installCommands.slice(0, 12),
     "Perform dependency and build commands in the assigned sandbox using committed lockfiles. Keep .untzr-cache out of the source patch. Inspect the repository for additional stack-specific setup and report an unavailable prerequisite with its failing command.",
-    "Tests that start a local web server can use the Paperclip projects run_untzr_local_check tool with the project's test program and separate arguments. It gives the test private loopback after you install locked dependencies and any browsers.",
-    "For an Untzr patch deliverable, save a binary full-index Git diff from the approved start inside the checkout and call the Paperclip projects submit_untzr_source tool with its relative path. Use its receipt before completing the issue.",
+    "Use the private local-check tool for loopback tests when available. If it is unavailable and the repository already runs the exact browser command in PR CI, continue the implementation and report that check as pending CI. Do not claim a result you did not verify.",
+    "A ready implementation must submit a binary full-index Git diff through the Paperclip projects submit_untzr_source tool, then call finish_untzr_implementation with its revision ID and SHA-256. Use this run-scoped gateway to finish the assigned implementation.",
   ].join(" ");
   if (!tools.length) return { environment: directories, instructions, readOnlyRoot: root };
   const env = {
@@ -144,6 +144,7 @@ export async function prepareUntzrProjectToolchains(input: {
     }
   }
   const projected = z.object({ PATH: z.string().min(1) }).parse(JSON.parse((await mise(["env", "--json", ...tools])).stdout));
+  const toolchainPath = [join(directories.GEM_HOME, "bin"), projected.PATH].join(":");
   return { environment: { ...directories, ...(rustVersion ? { RUSTUP_TOOLCHAIN: rustVersion } : {}),
-    PATH: [join(directories.GEM_HOME, "bin"), projected.PATH].join(":") }, instructions, readOnlyRoot: root };
+    PATH: toolchainPath, PAPERCLIP_UNTZR_TOOLCHAIN_PATH: toolchainPath }, instructions, readOnlyRoot: root };
 }

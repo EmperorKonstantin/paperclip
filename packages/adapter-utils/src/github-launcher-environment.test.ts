@@ -126,6 +126,21 @@ describe("managed GitHub launcher environment", () => {
     }
   });
 
+  it("uses the prepared project toolchain in Bash while keeping the governed git and gh launchers first", async () => {
+    const fixture = await sandbox("baseline/bin");
+    const projectBin = path.join(fixture.root, "project/bin");
+    await mkdir(projectBin, { recursive: true });
+    await writeFile(path.join(projectBin, "cargo"), "#!/bin/sh\nprintf cargo-from-project\n", { mode: 0o700 });
+    const env = await prepareGitHubOperationLaunchers({
+      runId: "project-toolchain-path", target: null, cwd: fixture.root, env: { PATH: fixture.remotePath },
+    });
+    roots.push(env.PAPERCLIP_GITHUB_LAUNCHER_DIR);
+    const result = await exec("/bin/bash", ["-c", 'source "$BASH_ENV"; command -v git; command -v gh; cargo'], {
+      env: { ...env, PAPERCLIP_UNTZR_TOOLCHAIN_PATH: projectBin },
+    });
+    expect(result.stdout).toBe(`${env.PAPERCLIP_GITHUB_LAUNCHER_DIR}/git\n${env.PAPERCLIP_GITHUB_LAUNCHER_DIR}/gh\ncargo-from-project`);
+  });
+
   it("settles failed upload batches before rejecting and starting no later files", async () => {
     const fixture = await sandbox("usr/bin", true);
     let release!: () => void;
