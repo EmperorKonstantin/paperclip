@@ -849,10 +849,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       };
       const untzr = issueId && executionTarget?.kind !== "remote" && executionWorkspace.cwd
         ? await readUntzrIssueExecution(db, agent.companyId, issueId) : null;
-      const start = untzr?.execution.publication?.startingCommit;
+      const publication = untzr?.execution.publication;
+      const start = publication?.startingCommit;
       const projectTools = start && untzr && executionWorkspace.cwd
         ? await prepareUntzrProjectToolchains({
             cwd: executionWorkspace.cwd!, commit: start, companyId: agent.companyId, projectId: untzr.execution.projectId,
+            correction: Boolean(publication?.predecessorIssueId && publication.implementerAgentId === agent.id),
           })
         : null;
       const configuredEnv = parseObject(runtimeConfig.env);

@@ -356,7 +356,9 @@ describe("managed AI connections", () => {
         await activate().expect(200);
         expect(wakeup.mock.calls.at(-1)).toEqual(wakeup.mock.calls.at(-2));
         expect(wakeup).toHaveBeenLastCalledWith(stages[0].id, expect.objectContaining({
-          contextSnapshot: { issueId: nextIssue.id, executionWorkspaceId: correctionWorkspace.id },
+          contextSnapshot: { issueId: nextIssue.id, executionWorkspaceId: correctionWorkspace.id, forceFreshSession: true },
+          manualUserWake: true,
+          allowRunCoalescing: false,
           idempotencyKey: expect.stringMatching(/^untzr:/),
         }));
         expect(guardedGrant).toHaveBeenCalledWith(db, expect.objectContaining({ method: "subscription" }),
@@ -618,10 +620,29 @@ describe("managed AI connections", () => {
       expect((await retryHandoff("source.patch").expect(200)).body.result.structuredContent).toEqual(submission);
       await updateCheckout({ providerType: "git_worktree" });
       expect((await finish(submission.revisionId, "a".repeat(64)).expect(200)).body.result.isError).toBe(true);
+      const [beforeCorrection] = await db.select({ scope: issues.untzrExecution })
+        .from(issues).where(eq(issues.id, issue.id));
+      await db.update(issues).set({ untzrExecution: { ...beforeCorrection.scope!, publication: {
+        ...beforeCorrection.scope!.publication!, predecessorIssueId: randomUUID(), implementerAgentId: approved.id,
+      } } }).where(eq(issues.id, issue.id));
+      const oldEvidence = await documents.upsertIssueDocument({
+        issueId: issue.id, key: "untzr-evidence", format: "markdown", baseRevisionId: null,
+        body: JSON.stringify({ sha: startingCommit, verdict: "pass", summary: "Prior run" }),
+        createdByAgentId: approved.id, createdByRunId: run.id,
+      });
+      const incomplete = (await finish(submission.revisionId, submission.sha256).expect(200)).body.result;
+      expect(incomplete.isError).toBe(true);
+      expect(incomplete.content[0].text).toContain("record_untzr_stage_result in this run");
+      const corrected = (await request(uploads).post("/mcp/project-tools").set("Authorization", "Bearer " + signed(retryRun.id))
+        .send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "record_untzr_stage_result",
+          arguments: { verdict: "pass", summary: "Verified the correction in this run." } } }).expect(200)).body.result;
+      expect(corrected.structuredContent).toMatchObject({ status: "in_progress", runId: retryRun.id });
+      expect(corrected.structuredContent.revisionId).not.toBe(oldEvidence.document.latestRevisionId);
       const finished = (await finish(submission.revisionId, submission.sha256).expect(200)).body.result;
       expect(finished.isError, finished.content?.[0]?.text).not.toBe(true);
       expect(finished.structuredContent)
         .toMatchObject({ issueId: issue.id, runId: retryRun.id, status: "done", sha256: submission.sha256 });
+      await db.update(issues).set({ untzrExecution: beforeCorrection.scope }).where(eq(issues.id, issue.id));
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, retryRun.id));
       const [review] = await db.insert(issues).values({
         companyId, projectId: project.id, projectWorkspaceId: workspace.id, title: "Independent review",

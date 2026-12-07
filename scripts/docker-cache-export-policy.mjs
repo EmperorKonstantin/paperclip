@@ -346,7 +346,7 @@ function main() {
 
   const scope = cacheWriteScope(repository, ref);
   const lockfileRefreshed = scope ? isLockfileDirty() : false;
-  const runtimeDigest = scope === "untzr" ? process.env.RUNTIME_INPUTS_DIGEST ?? "" : undefined;
+  const runtimeDigest = scope === "untzr" ? process.env.RUNTIME_INPUTS_DIGEST || undefined : undefined;
   const currentKey = scope ? computeWorkspaceBuildcacheKey(process.cwd(), runtimeDigest) : null;
 
   let remoteCacheExists = false;

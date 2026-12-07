@@ -27,7 +27,7 @@ export const untzrSourceReport = z.object({
 const finishSchema = z.object({ revisionId: z.uuid(), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 export const untzrFinishToolDefinition = {
   name: UNTZR_FINISH_TOOL,
-  description: "Finish the current completed implementation after submitting its signed patch and running its available project checks. Use the revision ID and SHA-256 from your source receipt. Report any checks delegated to the existing PR CI as pending there.",
+  description: "Finish the current completed implementation after submitting its signed patch and running its available project checks. For corrections, call record_untzr_stage_result in this run before finishing. Use the revision ID and SHA-256 from your source receipt. Report any checks delegated to the existing PR CI as pending there.",
   inputSchema: z.toJSONSchema(finishSchema),
 };
 
@@ -166,6 +166,17 @@ export async function finishUntzrImplementation(db: Db, binding: RunBinding, raw
         attachment.originatingRunId !== run.id || attachment.createdByAgentId !== actor.id ||
         attachment.sha256 !== sha256 || attachment.byteSize > UNTZR_SOURCE_MAX_BYTES) {
       throw forbidden("Finish requires the matching signed attachment from this run.");
+    }
+    if (publication.predecessorIssueId && publication.implementerAgentId === actor.id) {
+      const documents = documentService(tx);
+      const evidence = await documents.getIssueDocumentByKey(issue.id, "untzr-evidence");
+      const stage = evidence?.latestRevisionId
+        ? await documents.getIssueDocumentRevision(issue.id, "untzr-evidence", evidence.latestRevisionId)
+        : null;
+      if (!stage?.isLatest || stage.companyId !== issue.companyId || stage.createdByRunId !== run.id ||
+          stage.createdByAgentId !== actor.id || stage.createdByUserId) {
+        throw conflict("Record the correction checks with record_untzr_stage_result in this run before finishing.");
+      }
     }
     const status = await completeAssignedIssue(tx, issue, binding);
     return { issueId: issue.id, runId: run.id, revisionId, sha256, status };

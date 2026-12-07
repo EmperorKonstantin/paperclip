@@ -16911,6 +16911,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ? await prepareUntzrProjectToolchains({
         cwd: input.execution.workspace.cwd!, commit: publication.startingCommit,
         companyId: execution.execution.companyId, projectId: execution.execution.projectId,
+        correction: Boolean(publication.predecessorIssueId && publication.implementerAgentId === input.execution.binding.agentId),
         signal: input.executionContext?.signal,
       })
     : null;

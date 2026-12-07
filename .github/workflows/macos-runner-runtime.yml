@@ -25,6 +25,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository != 'EmperorKonstantin/paperclip'
     runs-on: macos-15
     timeout-minutes: 45
     outputs:

@@ -42,7 +42,7 @@ export function discoverUntzrRuntimePins(files: Record<string, string>) {
 }
 
 export async function prepareUntzrProjectToolchains(input: {
-  cwd: string; commit: string; companyId: string; projectId: string; signal?: AbortSignal;
+  cwd: string; commit: string; companyId: string; projectId: string; correction?: boolean; signal?: AbortSignal;
 }): Promise<{ environment: Record<string, string>; instructions: string; readOnlyRoot: string }> {
   if (!/^[a-f0-9]{40}$/.test(input.commit) || !isAbsolute(input.cwd)) {
     throw new Error("Project setup requires the pinned commit and assigned local checkout.");
@@ -97,7 +97,9 @@ export async function prepareUntzrProjectToolchains(input: {
     ...installCommands.slice(0, 12),
     "Perform dependency and build commands in the assigned sandbox using committed lockfiles. Keep .untzr-cache out of the source patch. Inspect the repository for additional stack-specific setup and report an unavailable prerequisite with its failing command.",
     "Use the private local-check tool for loopback tests when available. If it is unavailable and the repository already runs the exact browser command in PR CI, continue the implementation and report that check as pending CI. Do not claim a result you did not verify.",
-    "A ready implementation must submit a binary full-index Git diff through the Paperclip projects submit_untzr_source tool, then call finish_untzr_implementation with its revision ID and SHA-256. If the assignment requests untzr-evidence, use record_untzr_stage_result to record it. Use this run-scoped gateway to finish the assigned work.",
+    input.correction
+      ? "You are the engineer assigned to perform this correction in the current run. Work in the retained checkout and resolve the findings in the assignment. Previous comments, patch files and receipts are historical. Check the current changes against the starting commit and regenerate the binary full-index patch from the corrected tree. Run available checks before submitting. Submit that patch with submit_untzr_source, then call record_untzr_stage_result with this run's checks and verdict. Finish with finish_untzr_implementation using the receipt from this run. The Paperclip projects tools perform this handoff. A board API call or delegation is unnecessary."
+      : "A ready implementation must submit a binary full-index Git diff through the Paperclip projects submit_untzr_source tool, then call finish_untzr_implementation with its revision ID and SHA-256. If the assignment requests untzr-evidence, use record_untzr_stage_result to record it. Use this run-scoped gateway to finish the assigned work.",
   ].join(" ");
   if (!tools.length) return { environment: directories, instructions, readOnlyRoot: root };
   const env = {
