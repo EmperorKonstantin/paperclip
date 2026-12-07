@@ -527,7 +527,8 @@ describe("managed AI connections", () => {
       const assignedCheckout = await mkdtemp(path.join(home, "source-checkout-"));
       const [executionWorkspace] = await db.insert(executionWorkspaces).values({
         companyId, projectId: project.id, projectWorkspaceId: workspace.id, sourceIssueId: issue.id,
-        mode: "isolated_workspace", strategyType: "git_worktree", name: "Source checkout", cwd: assignedCheckout,
+        mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree",
+        name: "Source checkout", cwd: assignedCheckout,
       }).returning();
       await db.update(issues).set({ status: "in_progress", executionWorkspaceId: executionWorkspace.id, executionRunId: run.id })
         .where(eq(issues.id, issue.id));
@@ -551,6 +552,15 @@ describe("managed AI connections", () => {
       const retryHandoff = (file: string) => request(uploads).post("/mcp/project-tools")
         .set("Authorization", "Bearer " + signed(retryRun.id))
         .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_untzr_source", arguments: { path: file } } });
+      const updateCheckout = (change: Partial<typeof executionWorkspaces.$inferInsert>) =>
+        db.update(executionWorkspaces).set(change).where(eq(executionWorkspaces.id, executionWorkspace.id));
+      for (const change of [{ providerType: "plugin" }, { status: "archived" }, { projectWorkspaceId: null }]) {
+        await updateCheckout(change);
+        const rejected = (await retryHandoff("source.patch").expect(200)).body.result;
+        expect(rejected.isError).toBe(true);
+        expect(rejected.content[0].text).toContain("The verified local checkout is unavailable.");
+        await updateCheckout({ providerType: "git_worktree", status: "active", projectWorkspaceId: workspace.id });
+      }
       for (const invalid of ["../source.patch", "large.patch"]) {
         expect((await retryHandoff(invalid).expect(200)).body.result.isError).toBe(true);
       }
@@ -560,7 +570,9 @@ describe("managed AI connections", () => {
       expect((await finish(attributed, sha256).expect(200)).body.result.isError).toBe(true);
       const submission = (await retryHandoff("source.patch").expect(200)).body.result.structuredContent;
       expect(submission).toMatchObject({ runId: retryRun.id, sha256: createHash("sha256").update(patchBytes).digest("hex"), startingCommit });
+      await updateCheckout({ providerType: "local_fs" });
       expect((await retryHandoff("source.patch").expect(200)).body.result.structuredContent).toEqual(submission);
+      await updateCheckout({ providerType: "git_worktree" });
       expect((await finish(submission.revisionId, "a".repeat(64)).expect(200)).body.result.isError).toBe(true);
       const finished = (await finish(submission.revisionId, submission.sha256).expect(200)).body.result;
       expect(finished.isError, finished.content?.[0]?.text).not.toBe(true);
