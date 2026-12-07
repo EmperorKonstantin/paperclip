@@ -1,5 +1,6 @@
 import { Readable } from "node:stream";
 import { untzrIntegrationRoutes } from "../routes/untzr-integration.js";
+import * as untzrExecution from "../services/untzr-execution.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
@@ -320,6 +321,49 @@ describe("managed AI connections", () => {
           predecessorIssueId: accepted.body.issueId, implementerAgentId: stages[0].id,
         },
       });
+
+      const [correctionWorkspace] = await db.insert(executionWorkspaces).values({
+        companyId, projectId: project.id, projectWorkspaceId: workspace.id, sourceIssueId: nextIssue.id,
+        mode: "isolated_workspace", strategyType: "git_worktree", providerType: "git_worktree",
+        name: "Existing correction checkout", cwd: home,
+      }).returning();
+      const [completedCorrection] = await db.update(issues).set({
+        status: "done", executionWorkspaceId: correctionWorkspace.id,
+        untzrExecution: { ...nextIssue.untzrExecution, method: "subscription", provider: "openai" },
+      }).where(eq(issues.id, nextIssue.id)).returning();
+      const retryCorrection = {
+        requestId: randomUUID(), statusVersion: completedCorrection.statusVersion, agentId: stages[0].id,
+        executionWorkspaceId: correctionWorkspace.id, startingCommit: releasedCommit,
+      };
+      const activate = (retry = retryCorrection, originalRequest = followUp.requestId) => request(app).post("/activate")
+        .set("Authorization", `Bearer ${integrationKey}`)
+        .send({ subject: users[0], companyId, projectId: project.id, issueId: nextIssue.id,
+          requestId: originalRequest, retryCorrection: retry });
+      const guardedGrant = vi.spyOn(untzrExecution, "assertUntzrExecution").mockResolvedValue({} as never);
+      try {
+        const beforeWake = wakeup.mock.calls.length;
+        await activate(retryCorrection, randomUUID()).expect(403);
+        await activate({ ...retryCorrection, startingCommit: "e".repeat(40) }).expect(403);
+        await activate({ ...retryCorrection, executionWorkspaceId: randomUUID() }).expect(403);
+        await activate({ ...retryCorrection, statusVersion: retryCorrection.statusVersion + 1 }).expect(409);
+        expect(wakeup).toHaveBeenCalledTimes(beforeWake);
+        await activate().expect(200).expect({ issueId: nextIssue.id, executionWorkspaceId: correctionWorkspace.id });
+        const [reopened] = await db.select().from(issues).where(eq(issues.id, nextIssue.id));
+        expect(reopened).toMatchObject({
+          status: "todo", statusVersion: completedCorrection.statusVersion + 1, assigneeAgentId: stages[0].id,
+          executionWorkspaceId: correctionWorkspace.id,
+        });
+        await activate().expect(200);
+        expect(wakeup.mock.calls.at(-1)).toEqual(wakeup.mock.calls.at(-2));
+        expect(wakeup).toHaveBeenLastCalledWith(stages[0].id, expect.objectContaining({
+          contextSnapshot: { issueId: nextIssue.id, executionWorkspaceId: correctionWorkspace.id },
+          idempotencyKey: expect.stringMatching(/^untzr:/),
+        }));
+        expect(guardedGrant).toHaveBeenCalledWith(db, expect.objectContaining({ method: "subscription" }),
+          expect.objectContaining({ userId: users[0], workspaceId: workspace.id, agentId: stages[0].id }));
+      } finally {
+        guardedGrant.mockRestore();
+      }
 
       const provisioningId = randomUUID();
       const keyRequest = (endpoint: string, user: number, body: object) => request(app).post(endpoint)

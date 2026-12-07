@@ -2,7 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
-import { adapterAuthSessions, agents, connectionGrants, heartbeatRuns, issueCreateIdempotencyKeys, issues, toolConnections, type Db } from "@paperclipai/db";
+import { adapterAuthSessions, agents, connectionGrants, executionWorkspaces, heartbeatRuns, issueCreateIdempotencyKeys, issues, toolConnections, type Db } from "@paperclipai/db";
 import { agentHarnessType, aiConnectionMetadataSchema, createAiConnectionSchema } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { validate } from "../middleware/validate.js";
@@ -48,7 +48,13 @@ const launch = context.extend({
     (!body.deferStart || Boolean(body.subscriptionGeneration && body.taskBranch && body.repositoryId)), {
   message: "Publisher launches require the approved repository, workspace, branch and starting commit. Follow-ups also require a predecessor.",
 });
-const activationRequest = context.extend({ issueId: uuid, requestId: handoffRequestId });
+const activationRequest = context.extend({
+  issueId: uuid, requestId: handoffRequestId,
+  retryCorrection: z.object({
+    requestId: uuid, statusVersion: z.number().int().nonnegative(), agentId: uuid, executionWorkspaceId: uuid,
+    startingCommit: untzrPublicationSchema.shape.startingCommit,
+  }).strict().optional(),
+});
 
 const releaseRequest = context.extend({
   issueId: uuid,
@@ -389,7 +395,8 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     const scope = await resolveScope(body);
     const handoffId = handoffKey(body.subject, body.projectId, body.requestId);
     const [row] = await db.select({ execution: issues.untzrExecution, status: issues.status,
-      statusVersion: issues.statusVersion, agent: agents })
+      statusVersion: issues.statusVersion, agent: agents, executionWorkspaceId: issues.executionWorkspaceId,
+      executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
       .from(issues)
       .innerJoin(issueCreateIdempotencyKeys, and(eq(issueCreateIdempotencyKeys.issueId, issues.id),
         eq(issueCreateIdempotencyKeys.companyId, scope.companyId), eq(issueCreateIdempotencyKeys.idempotencyKey, handoffId)))
@@ -402,16 +409,41 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     }
     await assertUntzrExecution(db, execution.data, { ...scope, agentId: row.agent.id,
       adapter: row.agent.adapterType, config: row.agent.adapterConfig });
-    if (row.status === "backlog") {
+    const retry = body.retryCorrection;
+    if (retry) {
+      const publication = execution.data.publication;
+      if (!publication?.predecessorIssueId || publication.implementerAgentId !== row.agent.id ||
+          publication.startingCommit !== retry.startingCommit || retry.agentId !== row.agent.id ||
+          row.executionWorkspaceId !== retry.executionWorkspaceId) {
+        throw forbidden("The retry does not match the approved correction checkout.");
+      }
+      const [workspace] = await db.select({ id: executionWorkspaces.id }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.id, retry.executionWorkspaceId), eq(executionWorkspaces.companyId, scope.companyId),
+        eq(executionWorkspaces.projectId, scope.projectId), eq(executionWorkspaces.projectWorkspaceId, scope.workspaceId),
+        eq(executionWorkspaces.sourceIssueId, body.issueId), eq(executionWorkspaces.status, "active"),
+      ));
+      if (!workspace || row.executionRunId || row.checkoutRunId) {
+        throw conflict("The correction checkout is unavailable or still has an active execution.");
+      }
+      if (row.status === "done" && row.statusVersion === retry.statusVersion) {
+        await issueService(db).update(body.issueId, { status: "todo", companyGuard: scope.companyId,
+          actorUserId: scope.userId, expectedStatusVersion: retry.statusVersion, expectedCompletedAssignee: row.agent.id,
+          expectedExecutionLock: { executionRunId: null, checkoutRunId: null } });
+      } else if (row.status !== "todo" || row.statusVersion !== retry.statusVersion + 1) {
+        throw conflict("The approved correction status changed before retry.");
+      }
+    } else if (row.status === "backlog") {
       await issueService(db).update(body.issueId, { status: "todo", companyGuard: scope.companyId,
         actorUserId: scope.userId, expectedStatusVersion: row.statusVersion });
     }
-    if (row.status === "backlog" || row.status === "todo") await heartbeat.wakeup(row.agent.id, {
+    if (retry || row.status === "backlog" || row.status === "todo") await heartbeat.wakeup(row.agent.id, {
       source: "assignment", triggerDetail: "system", reason: "issue_assigned",
-      payload: { issueId: body.issueId }, contextSnapshot: { issueId: body.issueId }, idempotencyKey: handoffId,
+      payload: { issueId: body.issueId },
+      contextSnapshot: { issueId: body.issueId, ...(retry ? { executionWorkspaceId: retry.executionWorkspaceId } : {}) },
+      idempotencyKey: retry ? handoffKey(body.subject, body.projectId, "correction-retry:" + retry.requestId) : handoffId,
       requestedByActorType: "user", requestedByActorId: scope.userId,
     });
-    res.json({ issueId: body.issueId });
+    res.json({ issueId: body.issueId, ...(retry ? { executionWorkspaceId: retry.executionWorkspaceId } : {}) });
   });
   router.post("/source", validate(sourceRequest), async (req, res) => {
     const body = sourceRequest.parse(req.body);
