@@ -474,17 +474,20 @@ jobs:
           RUNTIME_INPUTS_DIGEST: ${{ needs.macos_runner_runtime.outputs.inputs_digest }}
         run: node scripts/docker-cache-export-policy.mjs
 
-      # Pre-warm the local Docker daemon with the most recent published master
-      # image's layers while Buildx builds and pushes, so the post-push PID 1
-      # orphan-reaping probe (`docker run --pull always`) only downloads and
-      # extracts the small changed top layers (~30s instead of ~3m).
+      # Pull unchanged layers in parallel with Buildx so the exact-digest PID
+      # 1 probe can start as soon as the new layers arrive.
       - name: Pre-warm base layers for PID 1 probe
-        if: steps.promote.outputs.digest == '' && vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: >-
+          steps.promote.outputs.digest == '' && github.event_name == 'push' && (
+            (vars.CORE_RELEASE_AWS_ENABLED == 'true' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && github.ref == 'refs/heads/master') ||
+            (github.repository == 'EmperorKonstantin/paperclip' && github.ref == 'refs/heads/untzr' && steps.cache-policy.outputs.reason == 'cache-key-unchanged')
+          )
         timeout-minutes: 1
         continue-on-error: true
         env:
           IMAGE_NAME: ${{ env.IMAGE_REPOSITORY }}
           PLATFORM: ${{ matrix.platform }}
+          VERIFIED_FORK_BASE_SHA: ${{ github.ref == 'refs/heads/untzr' && steps.cache-policy.outputs.base_sha || '' }}
           PID_FILE: ${{ runner.temp }}/pid1-prewarm.pid
           LOG_FILE: ${{ runner.temp }}/pid1-prewarm.log
         run: bash scripts/docker-pid1-prewarm.sh start
