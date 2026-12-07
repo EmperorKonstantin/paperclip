@@ -360,7 +360,7 @@ function buildManagedMcpBlock(input: {
       `http_headers = { Authorization = ${tomlString(`Bearer ${gateway.bearerToken}`)} }`,
     );
     if (gateway.approveUntzrHandoff) {
-      lines.push('tools = { submit_untzr_source = { approval_mode = "approve" }, finish_untzr_implementation = { approval_mode = "approve" } }');
+      lines.push('tools = { submit_untzr_source = { approval_mode = "approve" }, finish_untzr_implementation = { approval_mode = "approve" }, record_untzr_stage_result = { approval_mode = "approve" } }');
     }
   });
   lines.push(MANAGED_MCP_BLOCK_END);

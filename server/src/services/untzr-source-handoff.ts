@@ -12,6 +12,7 @@ import { assertUntzrExecution, untzrExecutionSchema } from "./untzr-execution.js
 
 export const UNTZR_SOURCE_TOOL = "submit_untzr_source";
 export const UNTZR_FINISH_TOOL = "finish_untzr_implementation";
+export const UNTZR_STAGE_TOOL = "record_untzr_stage_result";
 export const UNTZR_SOURCE_MAX_BYTES = 1024 * 1024;
 export const untzrSourceToolSchema = z.object({ path: z.string().min(1).max(1000) }).strict();
 export const untzrSourceToolDefinition = {
@@ -28,6 +29,16 @@ export const untzrFinishToolDefinition = {
   name: UNTZR_FINISH_TOOL,
   description: "Finish the current completed implementation after submitting its signed patch and running its available project checks. Use the revision ID and SHA-256 from your source receipt. Report any checks delegated to the existing PR CI as pending there.",
   inputSchema: z.toJSONSchema(finishSchema),
+};
+
+const stageResultSchema = z.object({
+  verdict: z.enum(["pass", "advisory", "changes_requested", "blocked"]),
+  summary: z.string().trim().min(1).max(4000),
+}).strict();
+export const untzrStageToolDefinition = {
+  name: UNTZR_STAGE_TOOL,
+  description: "Record findings for the assigned Untzr review, QA or correction commit. This finishes an independent review stage. A correction must also submit and finish its signed source.",
+  inputSchema: z.toJSONSchema(stageResultSchema),
 };
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
@@ -97,6 +108,38 @@ export async function runUntzrLocalCheck(db: Db, binding: RunBinding, arguments_
   }, { environment: prepared.environment, readOnlyRoot: prepared.readOnlyRoot });
 }
 
+async function completeAssignedIssue(tx: Db, issue: typeof issues.$inferSelect, binding: RunBinding) {
+  const updated = await issueService(tx).update(issue.id, {
+    status: "done", companyGuard: binding.companyId, actorAgentId: binding.agentId, actorRunId: binding.runId,
+    expectedExecutionLock: { executionRunId: issue.executionRunId, checkoutRunId: issue.checkoutRunId },
+  }, tx);
+  if (updated?.status !== "done") throw conflict("Paperclip could not finish the current Untzr assignment.");
+  return updated.status;
+}
+
+export async function recordUntzrStageResult(db: Db, binding: RunBinding, raw: unknown) {
+  const result = stageResultSchema.parse(raw);
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const { issue, publication } = await authorizeUntzrCheckout(tx, binding, true);
+    if (!publication.predecessorIssueId || !publication.implementerAgentId) {
+      throw forbidden("Untzr evidence requires an approved follow-on stage.");
+    }
+    const documents = documentService(tx);
+    const existing = await documents.getIssueDocumentByKey(issue.id, "untzr-evidence");
+    const saved = await documents.upsertIssueDocument({
+      issueId: issue.id, key: "untzr-evidence", title: "Untzr stage evidence", format: "markdown",
+      body: JSON.stringify({ sha: publication.startingCommit, ...result }),
+      baseRevisionId: existing?.latestRevisionId ?? null,
+      createdByAgentId: binding.agentId, createdByRunId: binding.runId,
+    });
+    const status = binding.agentId === publication.implementerAgentId ? issue.status
+      : await completeAssignedIssue(tx, issue, binding);
+    return { issueId: issue.id, runId: binding.runId, revisionId: saved.document.latestRevisionId,
+      sha: publication.startingCommit, status };
+  });
+}
+
 export async function finishUntzrImplementation(db: Db, binding: RunBinding, raw: unknown) {
   const { revisionId, sha256 } = finishSchema.parse(raw);
   return db.transaction(async transaction => {
@@ -119,12 +162,8 @@ export async function finishUntzrImplementation(db: Db, binding: RunBinding, raw
         attachment.sha256 !== sha256 || attachment.byteSize > UNTZR_SOURCE_MAX_BYTES) {
       throw forbidden("Finish requires the matching signed attachment from this run.");
     }
-    const updated = await service.update(issue.id, {
-      status: "done", companyGuard: issue.companyId, actorAgentId: actor.id, actorRunId: run.id,
-      expectedExecutionLock: { executionRunId: issue.executionRunId, checkoutRunId: issue.checkoutRunId },
-    }, tx);
-    if (updated?.status !== "done") throw conflict("Paperclip could not finish the current implementation.");
-    return { issueId: issue.id, runId: run.id, revisionId, sha256, status: updated.status };
+    const status = await completeAssignedIssue(tx, issue, binding);
+    return { issueId: issue.id, runId: run.id, revisionId, sha256, status };
   });
 }
 

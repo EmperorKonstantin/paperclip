@@ -97,7 +97,7 @@ export async function prepareUntzrProjectToolchains(input: {
     ...installCommands.slice(0, 12),
     "Perform dependency and build commands in the assigned sandbox using committed lockfiles. Keep .untzr-cache out of the source patch. Inspect the repository for additional stack-specific setup and report an unavailable prerequisite with its failing command.",
     "Use the private local-check tool for loopback tests when available. If it is unavailable and the repository already runs the exact browser command in PR CI, continue the implementation and report that check as pending CI. Do not claim a result you did not verify.",
-    "A ready implementation must submit a binary full-index Git diff through the Paperclip projects submit_untzr_source tool, then call finish_untzr_implementation with its revision ID and SHA-256. Use this run-scoped gateway to finish the assigned implementation.",
+    "A ready implementation must submit a binary full-index Git diff through the Paperclip projects submit_untzr_source tool, then call finish_untzr_implementation with its revision ID and SHA-256. If the assignment requests untzr-evidence, use record_untzr_stage_result to record it. Use this run-scoped gateway to finish the assigned work.",
   ].join(" ");
   if (!tools.length) return { environment: directories, instructions, readOnlyRoot: root };
   const env = {

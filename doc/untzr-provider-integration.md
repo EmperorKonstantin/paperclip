@@ -88,6 +88,12 @@ current assignment and latest signed receipt, including its attachment, all
 belong to the calling run. Untzr still requires the run to succeed and verifies
 the publication and downstream gates independently.
 
+A follow-on review, QA, or correction can use `record_untzr_stage_result`
+with a `verdict` and `summary`. The bridge derives the exact commit from the
+current authorization and records the run as the author. Independent review
+stages finish through that operation. Corrections record their evidence and
+then finish with the signed source receipt.
+
 After that run succeeds, call `POST /api/private/untzr/source` with the usual
 subject and project context plus `issueId`, `runId`, `revisionId` and the
 `startingCommit`, `taskBranch` and `executionWorkspaceId` from Untzr's
