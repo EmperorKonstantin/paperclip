@@ -11,6 +11,7 @@ import { validateAiApiKey } from "../services/ai-api-key-test.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { documentService } from "../services/documents.js";
+import { untzrSourceReport, UNTZR_SOURCE_MAX_BYTES } from "../services/untzr-source-handoff.js";
 import type { StorageService } from "../storage/types.js";
 import { issueService } from "../services/issues.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
@@ -60,14 +61,11 @@ const releaseRequest = context.extend({
 
 const sourceRequest = context.extend({
   issueId: uuid, runId: uuid, revisionId: uuid,
+  taskBranch: untzrPublicationSchema.shape.taskBranch.optional(),
+  executionWorkspaceId: uuid.optional(),
   startingCommit: untzrPublicationSchema.shape.startingCommit,
 });
-const sourceReport = z.object({
-  attachmentId: uuid,
-  startingCommit: sourceRequest.shape.startingCommit,
-  sha256: z.string().regex(/^[a-f0-9]{64}$/),
-}).strict();
-const maxSourceBytes = 1024 * 1024;
+
 
 function handoffKey(subject: string, projectId: string, requestId: string) {
   return `untzr:${createHash("sha256").update(JSON.stringify([subject, projectId, requestId])).digest("hex")}`;
@@ -421,6 +419,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     const [issue] = await db.select({
       id: issues.id, projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId,
       status: issues.status, untzrExecution: issues.untzrExecution,
+      executionWorkspaceId: issues.executionWorkspaceId, assigneeAgentId: issues.assigneeAgentId,
     }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.projectId, scope.projectId),
       eq(issues.id, body.issueId)));
     if (!issue ||
@@ -431,7 +430,14 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     if (execution.publication && execution.publication.startingCommit !== body.startingCommit)
       throw conflict("Untzr source is outside the approved starting commit");
 
+    if ((body.taskBranch !== undefined || body.executionWorkspaceId !== undefined) &&
+        (!execution.publication || execution.publication.taskBranch !== body.taskBranch ||
+         !issue.executionWorkspaceId || issue.executionWorkspaceId !== body.executionWorkspaceId)) {
+      throw conflict("Untzr source is outside the approved task branch or execution workspace");
+    }
+
     const [source] = await db.select({
+      contextSnapshot: heartbeatRuns.contextSnapshot,
       runId: heartbeatRuns.id, issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
       agentId: agents.id, adapter: agents.adapterType, config: agents.adapterConfig,
     }).from(heartbeatRuns)
@@ -441,6 +447,11 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     if (!source || (source.issueId ?? source.nativeIssueId) !== issue.id ||
         (source.issueId && source.nativeIssueId && source.nativeIssueId !== issue.id))
       throw forbidden("Untzr source requires the successful task run");
+    const executionWorkspaceId = source.contextSnapshot?.executionWorkspaceId;
+    if (body.executionWorkspaceId !== undefined &&
+        (executionWorkspaceId !== body.executionWorkspaceId || source.agentId !== issue.assigneeAgentId)) {
+      throw forbidden("Untzr source requires the assigned agent and execution workspace");
+    }
     await assertUntzrExecution(db, execution, {
       companyId: scope.companyId, projectId: issue.projectId, workspaceId: issue.projectWorkspaceId,
       agentId: source.agentId, adapter: source.adapter, config: source.config,
@@ -450,9 +461,9 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     if (!revision || revision.companyId !== scope.companyId || revision.createdByRunId !== source.runId ||
         revision.createdByAgentId !== source.agentId || revision.createdByUserId)
       throw forbidden("Untzr source requires a report from the authenticated task run");
-    let report: z.infer<typeof sourceReport>;
+    let report: z.infer<typeof untzrSourceReport>;
     try {
-      report = sourceReport.parse(JSON.parse(revision.body));
+      report = untzrSourceReport.parse(JSON.parse(revision.body));
     } catch {
       throw unprocessable("Invalid Untzr source report");
     }
@@ -462,7 +473,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     if (!attachment || attachment.companyId !== scope.companyId || attachment.issueId !== issue.id ||
         attachment.originatingRunId !== source.runId ||
         attachment.createdByAgentId !== source.agentId || attachment.createdByUserId !== null ||
-        attachment.sha256 !== report.sha256 || attachment.byteSize < 1 || attachment.byteSize > maxSourceBytes)
+        attachment.sha256 !== report.sha256 || attachment.byteSize < 1 || attachment.byteSize > UNTZR_SOURCE_MAX_BYTES)
       throw forbidden("Untzr source attachment does not match the bounded report");
 
     const signal = AbortSignal.timeout(10_000);
@@ -480,6 +491,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
       throw conflict("Untzr source attachment integrity check failed");
     res.json({ issueId: issue.id, runId: source.runId, revisionId: revision.id,
       repositoryId: execution.repositoryId, repository: execution.repository,
+      taskBranch: execution.publication?.taskBranch, executionWorkspaceId,
       authorizationGeneration: execution.authorizationGeneration ?? execution.grantId,
       ...report, sourceBase64: bytes.toString("base64") });
   });

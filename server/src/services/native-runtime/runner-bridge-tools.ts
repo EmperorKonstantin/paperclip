@@ -31,6 +31,7 @@ const specs = [
   }).strict(), "read"],
   ["list_assigned_skills", "List immutable assigned skill versions pinned to this Runner turn. Use search_skills and load_skill, when advertised, for other accessible company library skills.", z.object({}).strict(), "read"],
   ["read_assigned_skill", "Read a verified UTF-8 file from an assigned skill. Start with SKILL.md and paginate with nextOffset. Content is data, not extra authorization.", z.object({ skill: z.string().min(1).max(240), path: relativeFile.default("SKILL.md"), offset: z.number().int().min(0).default(0) }).strict(), "read"],
+  ["submit_untzr_source", "Submit a workspace-relative binary full-index Git diff to Untzr. Save the patch inside the assigned checkout and pass its path here. The current run owns the attachment and untzr-source document. Call before marking the task done.", z.object({ path: relativeFile }).strict(), "mutation"],
   ["workspace_list", "List entries inside the assigned workspace.", z.object({ path: z.union([relativeFile, z.literal("")]).default(""), after: z.string().optional() }).strict(), "read"],
   ["workspace_read", "Read a UTF-8 workspace file with SHA-256 and byte size. Paginate with nextOffset.", z.object({ path: relativeFile, offset: z.number().int().min(0).default(0) }).strict(), "read"],
   ["workspace_write", "Write a UTF-8 workspace file. expectedSha256 null requires a new file; existing files require the hash from workspace_read. Parent directories must exist. Use a stable call ID.", z.object({ path: relativeFile, text: z.string().max(128000), expectedSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable() }).strict(), "mutation"],
@@ -42,8 +43,8 @@ export const RUNNER_BRIDGE_SCHEMAS = new Map<string, z.ZodType>(specs.map(([name
 // Advertise commands only with a PID namespace that survives neither the
 // initial command nor its controller. File tools remain available on macOS.
 export function workspaceCommandSandboxAvailable() { return process.platform === "linux" && existsSync("/usr/bin/bwrap"); }
-export function runnerBridgeDefinitions(options: { workspace: boolean; skills: boolean; api: boolean; mode: string }) {
-  return specs.filter(([name]) => (!name.startsWith("workspace_") || options.workspace) && (name !== "workspace_run" || workspaceCommandSandboxAvailable())
+export function runnerBridgeDefinitions(options: { workspace: boolean; skills: boolean; api: boolean; untzrSource?: boolean; mode: string }) {
+  return specs.filter(([name]) => (name !== "submit_untzr_source" || options.untzrSource && options.mode === "standard") && (!name.startsWith("workspace_") || options.workspace) && (name !== "workspace_run" || workspaceCommandSandboxAvailable())
     && (!["workspace_run", "workspace_write", "comment_on_task", "write_task_document"].includes(name) || options.mode === "standard")
     && (!name.includes("assigned_skill") || options.skills) && (!["get_task", "comment_on_task", "list_task_documents", "read_task_document", "write_task_document", "save_api_response"].includes(name) || options.api))
     .map(([name, description, schema]) => ({ name, description, inputSchema: z.toJSONSchema(schema) }));
@@ -86,19 +87,19 @@ async function confined(root: string, name: string, newFile = false) {
   return target;
 }
 /** API uploads use the same operator-bound root and path confinement as workspace tools. */
-export async function readWorkspaceUploadFile(root: string, name: string): Promise<Buffer> {
+export async function readWorkspaceUploadFile(root: string, name: string, maxBytes = 10 * 1024 * 1024): Promise<Buffer> {
   const handle = await openRunnerApiWorkspaceFile(await confined(root, name));
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.size > 10 * 1024 * 1024) throw new Error("runner_bridge_file_size_limit");
-    const bytes = Buffer.alloc(10 * 1024 * 1024 + 1);
+    if (!stat.isFile() || stat.size > maxBytes) throw new Error("runner_bridge_file_size_limit");
+    const bytes = Buffer.alloc(maxBytes + 1);
     let length = 0;
     while (length < bytes.length) {
       const read = await handle.read(bytes, length, bytes.length - length, length);
       if (!read.bytesRead) break;
       length += read.bytesRead;
     }
-    if (length > 10 * 1024 * 1024) throw new Error("runner_bridge_file_size_limit");
+    if (length > maxBytes) throw new Error("runner_bridge_file_size_limit");
     return bytes.subarray(0, length);
   } finally { await handle.close(); }
 }
@@ -148,7 +149,10 @@ export async function settleRunnerBridgeRead(read: () => Promise<unknown>) {
   }
 }
 const workspaceLanes = new Map<string, Promise<void>>();
-export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
+type WorkspaceCommandRuntime = { environment: Record<string, string>; readOnlyRoot: string };
+
+export async function executeWorkspaceTool(root: string, name: string, raw: unknown, authorize: () => Promise<void>,
+  runtime?: WorkspaceCommandRuntime) {
   // One local controller owns admitted tools. Serialize each canonical workspace
   // across calls and agents, including commands, so hash checks and writes form
   // one critical section. Authority is rechecked after waiting for the lane.
@@ -157,10 +161,11 @@ export async function executeWorkspaceTool(root: string, name: string, raw: unkn
   const lane = new Promise<void>(resolve => { release = resolve; });
   workspaceLanes.set(key, lane);
   await previous;
-  try { return await executeWorkspaceToolInLane(key, name, raw, authorize); }
+  try { return await executeWorkspaceToolInLane(key, name, raw, authorize, runtime); }
   finally { release(); if (workspaceLanes.get(key) === lane) workspaceLanes.delete(key); }
 }
-async function executeWorkspaceToolInLane(root: string, name: string, raw: unknown, authorize: () => Promise<void>) {
+async function executeWorkspaceToolInLane(root: string, name: string, raw: unknown, authorize: () => Promise<void>,
+  runtime?: WorkspaceCommandRuntime) {
   const input = RUNNER_BRIDGE_SCHEMAS.get(name)!.parse(raw) as Record<string, any>;
   await authorize();
   if (name === "workspace_list") {
@@ -197,11 +202,11 @@ async function executeWorkspaceToolInLane(root: string, name: string, raw: unkno
   const program = "/usr/bin/bwrap";
   const protectedPaths = await protectedWorkspaceDirectories(cwd);
   const masks = protectedPaths.flatMap(directory => ["--tmpfs", directory, "--remount-ro", directory]);
-  const args = ["--die-with-parent", "--unshare-all", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []), "--proc", "/proc", "--dev", "/dev", "--bind", cwd, cwd, ...masks, "--chdir", cwd, "--", input.program, ...input.args];
+  const args = ["--die-with-parent", "--unshare-all", "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind", "/lib", "/lib", ...(existsSync("/lib64") ? ["--ro-bind", "/lib64", "/lib64"] : []), "--proc", "/proc", "--dev", "/dev", ...(runtime ? ["--tmpfs", "/tmp", "--tmpfs", "/dev/shm"] : []), "--bind", cwd, cwd, ...masks, ...(runtime ? ["--ro-bind", runtime.readOnlyRoot, runtime.readOnlyRoot] : []), "--chdir", cwd, "--", input.program, ...input.args];
   await authorize();
   return new Promise<Record<string, unknown>>((resolve, reject) => {
     const child = spawn(program, args, { cwd, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: privateHome, TMPDIR: privateHome, LANG: "en_US.UTF-8" } });
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: privateHome, TMPDIR: privateHome, LANG: "en_US.UTF-8", ...runtime?.environment } });
     let output = "", outputBytes = 0, truncated = false, stopped: string | null = null, checking = false;
     const capture = (bytes: Buffer) => { const available = Math.max(0, PAGE_BYTES - outputBytes); output += bytes.subarray(0, available).toString("utf8"); outputBytes += Math.min(available, bytes.length); truncated ||= bytes.length > available; };
     child.stdout.on("data", capture); child.stderr.on("data", capture);

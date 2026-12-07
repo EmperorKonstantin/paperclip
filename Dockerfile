@@ -387,7 +387,7 @@ RUN npm install --global --omit=dev \
     @google/gemini-cli@0.72.0 \
     @moonshot-ai/kimi-code@2.9.0 \
   && apt-get update \
-  && apt-get install -y --no-install-recommends openssh-client jq just \
+  && apt-get install -y --no-install-recommends openssh-client jq just build-essential pkg-config bubblewrap chromium-common \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
@@ -395,6 +395,18 @@ RUN npm install --global --omit=dev \
 # Project check commands must be available in every sandbox using this image.
 COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /usr/local/bin/uv
 RUN just --version && uv --version
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) arch=x64; digest=afd33f0ecd6682a1760541af388d3b3edb005b7b225193af87221cba0bc45128 ;; \
+      arm64) arch=arm64; digest=ddf0f92897d024ee839a6c06358df6a7a2563cf04f33f7fd4d27618dfa525a46 ;; \
+      *) echo "Unsupported project toolchain platform: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    curl --fail --silent --show-error --location --retry 2 --max-time 120 --proto '=https' --proto-redir '=https' \
+      "https://github.com/jdx/mise/releases/download/v2026.12.4/mise-v2026.12.4-linux-$arch" -o /tmp/untzr-mise; \
+    printf '%s  %s\n' "$digest" /tmp/untzr-mise | sha256sum -c -; \
+    install -m 0755 /tmp/untzr-mise /usr/local/bin/mise; \
+    rm /tmp/untzr-mise
 
 COPY --from=tailscale-client /out/tailscale /out/tailscaled /usr/local/bin/
 COPY --from=tailscale-client /out/LICENSE /usr/local/share/licenses/tailscale/LICENSE

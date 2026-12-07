@@ -5,9 +5,12 @@ import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
+import type { StorageService } from "../storage/types.js";
+import { workspaceCommandSandboxAvailable } from "../services/native-runtime/runner-bridge-tools.js";
+import { runUntzrLocalCheck, submitUntzrSource, UNTZR_SOURCE_TOOL, untzrLocalCheckToolDefinition, untzrSourceToolDefinition } from "../services/untzr-source-handoff.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
-export function projectToolRoutes(db: Db) {
+export function projectToolRoutes(db: Db, storage?: StorageService) {
   const router = Router();
   router.post("/mcp/project-tools", async (req, res) => {
     const context = await projectToolContext(db, req.actor);
@@ -16,11 +19,25 @@ export function projectToolRoutes(db: Db) {
     const send = (result: unknown) => res.json({ jsonrpc: "2.0", id, result });
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
-    const definitions = projectToolDefinitions(context.issue.workMode, true);
+    const sourceAvailable = Boolean(context.issue.untzrExecution && context.issue.workMode === "standard");
+    const definitions = [
+      ...projectToolDefinitions(context.issue.workMode, true),
+      ...(sourceAvailable ? [untzrSourceToolDefinition] : []),
+      ...(sourceAvailable && workspaceCommandSandboxAvailable() ? [untzrLocalCheckToolDefinition] : []),
+    ];
     if (method === "tools/list") return send({ tools: definitions });
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
+      if (params.name === UNTZR_SOURCE_TOOL || params.name === untzrLocalCheckToolDefinition.name) {
+        const binding = {
+          companyId: context.run.companyId, issueId: context.issue.id, agentId: context.run.agentId, runId: context.run.id,
+        };
+        const result = params.name === UNTZR_SOURCE_TOOL
+          ? await submitUntzrSource(db, binding, params.arguments, storage)
+          : await runUntzrLocalCheck(db, binding, params.arguments);
+        return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      }
       const apiUrl = process.env.PAPERCLIP_API_URL;
       if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
       const result = await callProjectTool({

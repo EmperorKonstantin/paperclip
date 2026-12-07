@@ -1340,6 +1340,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           wakePrompt,
           codexFallbackHandoffNote,
           sessionHandoffNote,
+          asString(context.paperclipUntzrProjectSetup, ""),
           taskContextNote,
           renderedPrompt,
         ]);

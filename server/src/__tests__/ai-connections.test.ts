@@ -4,6 +4,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { issueRoutes } from "../routes/issues.js";
+import { projectToolRoutes } from "../routes/project-tools.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { projectGitAuthorizationService } from "../services/project-git-authorization.js";
@@ -33,7 +34,7 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, activityLog, agentApiKeys, assets, authUsers, companies, agents, projects, projectAccessMembers, projectWorkspaces, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, issueCreateIdempotencyKeys, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, agentApiKeys, assets, authUsers, companies, agents, projects, projectAccessMembers, projectWorkspaces, executionWorkspaces, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, issueCreateIdempotencyKeys, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
@@ -465,6 +466,7 @@ describe("managed AI connections", () => {
       uploads.use(express.json());
       uploads.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: async () => null }));
       uploads.use(issueRoutes(db, storage));
+      uploads.use(projectToolRoutes(db, storage));
       uploads.use(errorHandler);
       const [otherRun] = await db.insert(heartbeatRuns).values({
         companyId, agentId: approved.id, issueId: issue.id, scopeKind: "issue",
@@ -522,6 +524,40 @@ describe("managed AI connections", () => {
       const fallbackReport = await writeSignedReport({ ...report, attachmentId: fallback.body.id });
       const otherRunReport = await writeSignedReport({ ...report, attachmentId: otherUpload.body.id });
       const wrongDigest = await writeSignedReport({ ...report, sha256: "b".repeat(64) });
+      const assignedCheckout = await mkdtemp(path.join(home, "source-checkout-"));
+      const [executionWorkspace] = await db.insert(executionWorkspaces).values({
+        companyId, projectId: project.id, projectWorkspaceId: workspace.id, sourceIssueId: issue.id,
+        mode: "isolated_workspace", strategyType: "git_worktree", name: "Source checkout", cwd: assignedCheckout,
+      }).returning();
+      await db.update(issues).set({ status: "in_progress", executionWorkspaceId: executionWorkspace.id, executionRunId: run.id })
+        .where(eq(issues.id, issue.id));
+      await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, executionWorkspaceId: executionWorkspace.id } })
+        .where(eq(heartbeatRuns.id, run.id));
+      const patchBytes = Buffer.from("diff --git a/fixture.bin b/fixture.bin\nBinary files differ\n");
+      await writeFile(path.join(assignedCheckout, "source.patch"), patchBytes);
+      await writeFile(path.join(assignedCheckout, "large.patch"), Buffer.alloc(1024 * 1024 + 1));
+      const handoff = (file: string) => request(uploads).post("/mcp/project-tools")
+        .set("Authorization", "Bearer " + signed(run.id))
+        .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_untzr_source", arguments: { path: file } } });
+      // A signed direct document already exists for this run. A second, different
+      // digest must not replace it. Give the sandbox retry its own active run.
+      const deniedChange = await handoff("source.patch").expect(200);
+      expect(deniedChange.body.result.isError).toBe(true);
+      const [retryRun] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: approved.id, issueId: issue.id, scopeKind: "issue", status: "running", responsibleUserId: userId,
+        contextSnapshot: { issueId: issue.id, executionWorkspaceId: executionWorkspace.id },
+      }).returning();
+      await db.update(issues).set({ executionRunId: retryRun.id }).where(eq(issues.id, issue.id));
+      const retryHandoff = (file: string) => request(uploads).post("/mcp/project-tools")
+        .set("Authorization", "Bearer " + signed(retryRun.id))
+        .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "submit_untzr_source", arguments: { path: file } } });
+      for (const invalid of ["../source.patch", "large.patch"]) {
+        expect((await retryHandoff(invalid).expect(200)).body.result.isError).toBe(true);
+      }
+      const submission = (await retryHandoff("source.patch").expect(200)).body.result.structuredContent;
+      expect(submission).toMatchObject({ runId: retryRun.id, sha256: createHash("sha256").update(patchBytes).digest("hex"), startingCommit });
+      expect((await retryHandoff("source.patch").expect(200)).body.result.structuredContent).toEqual(submission);
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, retryRun.id));
       const integrationKey = "fixture-untzr-integration-key-123456";
       const previousIntegrationKey = process.env.PAPERCLIP_UNTZR_INTEGRATION_KEY_SHA256;
       vi.stubEnv("PAPERCLIP_UNTZR_INTEGRATION_KEY_SHA256", createHash("sha256").update(integrationKey).digest("hex"));
@@ -551,6 +587,15 @@ describe("managed AI connections", () => {
         }
         await db.update(assets).set({ createdByAgentId: approved.id, createdByUserId: null }).where(eq(assets.id, attachment.assetId));
         expect(getObject).not.toHaveBeenCalled();
+        const newScope = { runId: retryRun.id, revisionId: submission.revisionId,
+          taskBranch: "untzr/0123456789abcdef", executionWorkspaceId: executionWorkspace.id };
+        await fetchSource({ ...newScope, taskBranch: "untzr/0000000000000000" }).expect(409);
+        await fetchSource({ ...newScope, executionWorkspaceId: randomUUID() }).expect(409);
+        const retrySource = await fetchSource(newScope).expect(200);
+        expect(retrySource.body).toMatchObject({
+          ...newScope, attachmentId: submission.attachmentId, sha256: submission.sha256,
+          sourceBase64: patchBytes.toString("base64"),
+        });
         const response = await fetchSource().expect(200);
         expect(response.body).toMatchObject({
           ...report, runId: run.id, issueId: issue.id, authorizationGeneration: grant.grantId,
