@@ -9,6 +9,7 @@ import type { StorageService } from "../storage/types.js";
 import { workspaceCommandSandboxAvailable } from "../services/native-runtime/runner-bridge-tools.js";
 import { finishUntzrImplementation, recordUntzrStageResult, runUntzrLocalCheck, submitUntzrSource, UNTZR_FINISH_TOOL, UNTZR_SOURCE_TOOL, UNTZR_STAGE_TOOL, untzrFinishToolDefinition, untzrLocalCheckToolDefinition, untzrSourceToolDefinition, untzrStageToolDefinition } from "../services/untzr-source-handoff.js";
 import { untzrExecutionSchema } from "../services/untzr-execution.js";
+import { canSubmitUntzrDraft, submitUntzrDraft, untzrDraftResultToolDefinition } from "../services/untzr-draft-result.js";
 
 /** Mounted after actor middleware; connection-scoped tokens cannot authenticate here. */
 export function projectToolRoutes(db: Db, storage?: StorageService) {
@@ -26,6 +27,7 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const sourceAvailable = Boolean(publication && (!stageAvailable || publication.implementerAgentId === context.run.agentId));
     const definitions = [
       ...projectToolDefinitions(context.issue.workMode, true),
+      ...(canSubmitUntzrDraft(context.issue, context.run.agentId) ? [untzrDraftResultToolDefinition] : []),
       ...(sourceAvailable ? [untzrSourceToolDefinition, untzrFinishToolDefinition] : []),
       ...(stageAvailable ? [untzrStageToolDefinition] : []),
       ...(publication && workspaceCommandSandboxAvailable() ? [untzrLocalCheckToolDefinition] : []),
@@ -49,9 +51,17 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
       }
       const apiUrl = process.env.PAPERCLIP_API_URL;
       if (!apiUrl) throw new Error("Paperclip API origin is unavailable");
+      const token = req.header("authorization")!.replace(/^Bearer\s+/i, "");
+      if (params.name === untzrDraftResultToolDefinition.name) {
+        const binding = await projectToolContext(db, req.actor, true, "Untzr draft");
+        const result = await submitUntzrDraft({
+          apiUrl, token, issue: binding.issue, agentId: binding.run.agentId, arguments: params.arguments,
+        });
+        return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      }
       const result = await callProjectTool({
         name: params.name, arguments: params.arguments ?? {}, apiUrl,
-        token: req.header("authorization")!.replace(/^Bearer\s+/i, ""),
+        token,
         companyId: context.run.companyId, issueId: context.issue.id, agentId: context.run.agentId,
         conversation: Boolean(context.issue.conversationAgentId),
         companyPrefix: params.name === "list_projects" ? (await db.select({ issuePrefix: companies.issuePrefix }).from(companies)
