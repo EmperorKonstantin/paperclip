@@ -829,14 +829,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     }
     const paperclipBaseEnv = buildPaperclipEnv(agent, ctx.agentIdentity);
     const untzrProjectSetup = asString(context.paperclipUntzrProjectSetup, "");
-    const runtimeMcpGateways = (ctx.runtimeMcp?.getServers() ?? []).map((server) => ({
-      name: server.name,
-      endpointPath: server.url,
-      bearerToken: server.token,
-      // The operator already authorized this checkout and its bounded patch handoff.
-      // The project gateway still checks the active run, workspace and grant.
-      approveUntzrHandoff: Boolean(untzrProjectSetup) && server.connectionId === "paperclip-project-tools",
-    }));
+    const runtimeMcpGateways = (ctx.runtimeMcp?.getServers() ?? []).map((server) => {
+      const projectTools = server.connectionId === "paperclip-project-tools";
+      return {
+        name: server.name,
+        endpointPath: server.url,
+        bearerToken: server.token,
+        // The operator already authorized this checkout and its bounded patch handoff.
+        // The project gateway still checks the active run, workspace and grant.
+        approveUntzrHandoff: Boolean(untzrProjectSetup) && projectTools,
+        // Only the run-authenticated project gateway can expose a private writing result.
+        approveUntzrDraftResult: projectTools,
+      };
+    });
     const managedMcpGateways = mergeManagedCodexMcpGateways(
       runtimeMcpGateways,
       managedMcpGatewaysFromContext(context),

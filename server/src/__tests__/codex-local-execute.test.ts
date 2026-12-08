@@ -221,7 +221,7 @@ describe("codex execute", () => {
     }
   });
 
-  it("writes managed MCP gateways into Codex config and warns on overlapping direct entries without logging tokens", async () => {
+  it.each([true, false])("writes scoped managed MCP approvals (prepared checkout = %s)", async (hasCheckout) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-codex-managed-mcp-"));
     const workspace = path.join(root, "workspace");
     const commandPath = path.join(root, "codex");
@@ -305,7 +305,7 @@ describe("codex execute", () => {
             },
           ],
         },
-        context: { paperclipUntzrProjectSetup: "Prepared runtime core:rust@1.99.0." },
+        context: hasCheckout ? { paperclipUntzrProjectSetup: "Prepared runtime core:rust@1.99.0." } : {},
         authToken: "run-jwt-token",
         onLog: async (stream, chunk) => {
           logs.push({ stream, chunk });
@@ -320,12 +320,16 @@ describe("codex execute", () => {
       expect(configText).toContain("[mcp_servers.\"paperclip-github\"]");
       expect(configText).toContain('url = "http://paperclip.local:3100/api/tool-gateway/gateways/gateway-1/mcp"');
       expect(configText).toContain('Authorization = "Bearer pcgw_secret-managed-token"');
-      const approval = 'tools = { submit_untzr_source = { approval_mode = "approve" }, finish_untzr_implementation = { approval_mode = "approve" }, record_untzr_stage_result = { approval_mode = "approve" } }';
+      const approvedTools = hasCheckout
+        ? ["submit_untzr_source", "finish_untzr_implementation", "record_untzr_stage_result", "submit_untzr_draft_result"]
+        : ["submit_untzr_draft_result"];
+      const approval = `tools = { ${approvedTools.map((name) => `${name} = { approval_mode = "approve" }`).join(", ")} }`;
       expect(configText.split(approval)).toHaveLength(2);
       const projectGateway = configText.indexOf('[mcp_servers."paperclip-projects"]');
       expect(projectGateway).toBeGreaterThanOrEqual(0);
       expect(configText.slice(projectGateway).split(/\n\[/, 1)[0]).toContain(approval);
-      expect(capture.argv).toContain("allow_login_shell=false");
+      expect(configText).not.toContain("default_tools_approval_mode");
+      expect(capture.argv.includes("allow_login_shell=false")).toBe(hasCheckout);
       expect(logs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
