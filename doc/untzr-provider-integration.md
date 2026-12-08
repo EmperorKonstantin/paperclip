@@ -14,6 +14,15 @@ private project. Match the workspace, repository ID, and agents in
 `PAPERCLIP_GITHUB_APP_PROJECTS`. Configure the GitHub App broker to issue repository-scoped read-only checkout
 credentials for these repositories.
 
+## Private writing results
+
+The managed Paperclip project-tools bridge offers `submit_untzr_draft_result`
+to the assignee of a private Untzr writing child task in standard mode. Send
+the draft as Markdown in `body`. The bridge takes the issue and author from
+the authenticated run. It saves `untzr-result` through the normal document API
+and completes the issue after verifying that the latest revision belongs to
+the writer. Retry with the same body if completion was interrupted.
+
 ## Profile Settings
 
 Send `subject`, `companyId`, and `projectId` with each action. Derive the
