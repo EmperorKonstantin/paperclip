@@ -6125,6 +6125,42 @@ it("aborts startup promptly on close while allowing the owned cleanup command to
   } finally { vi.useRealTimers(); }
 });
 
+it.each([false, true])("refreshes stale Codex skills only before bootstrap authority is issued (issued=%s)", async issued => {
+  const root = await mkdtemp(join(tmpdir(), "runner-stale-codex-skills-"));
+  const skills = join(root, "codex-home", "skills");
+  const stale = join(skills, "old", "SKILL.md");
+  const identity = { runnerInstanceId: "runner-test", environmentLeaseId: "lease-test", runId: "run-test",
+    normalizedSessionId: "session-test", turnId: "turn-test", itemId: "item-test" };
+  const artifact = { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` };
+  const prepared = new Error("cold launch reached provider registration");
+  await mkdir(join(skills, "old"), { recursive: true });
+  await writeFile(stale, "Old assignment");
+  if (issued) {
+    const core = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"), identity,
+      expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+    core.issueBootstrapTicket(60_000);
+  }
+  const { transport } = createCapabilityRunnerdCodexTransport({
+    stateDirectory: root, prpIdentity: identity, runnerArtifact: artifact,
+    runnerBinary: process.execPath, codexCommand: fakeCodex,
+    controlPlaneRegistration: async () => { throw prepared; },
+  });
+  try {
+    const opening = transport.request("thread/start", { cwd: root, model: "gpt-5.6-sol", dynamicTools: [] });
+    if (issued) {
+      await expect(opening).rejects.toThrow("runtime context skills home must be a fresh destination");
+      expect(await readFile(stale, "utf8")).toBe("Old assignment");
+    } else {
+      await expect(opening).rejects.toThrow(prepared);
+      expect(await readdir(skills)).toEqual([]);
+    }
+  } finally {
+    await transport.close().catch(() => undefined);
+    await runtimeMaterializer.releaseMaterializedNativeRuntimeSkills(skills);
+    await rm(root, { force: true, recursive: true });
+  }
+});
+
 it("launches and closes native Codex without materializing or editing the preconfigured home", async () => {
   const root = await mkdtemp(join(tmpdir(), "runner-preconfigured-launch-"));
   const home = join(root, "user-home");

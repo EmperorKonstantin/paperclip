@@ -6362,8 +6362,19 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
     }
     if (provider === "codex" && this.options.homeMode !== "preconfigured") {
-      if (this.#core?.unclaimedBootstrapCheckpoint()) {
+      const core = this.#core!;
+      const state = core.store.state;
+      // A cold continuation can inherit the derived skills tree after its
+      // former controller was retired. Only replace it before this controller
+      // has issued runner authority. Live adoption uses the resume path.
+      const newController = state.commands.length === 0
+        && state.connectionCount === 0
+        && state.bootstrapHistory?.credentialsIssued === 0
+        && state.bootstrapHistory.adopted === false;
+      if ((newController || core.unclaimedBootstrapCheckpoint()) && existsSync(localCodexHome)) {
+        assertRealDirectory(localCodexHome);
         await releaseMaterializedNativeRuntimeSkills(resolve(localCodexHome, "skills"));
+        this.#assertStartupOpen();
       }
       await prepareIsolatedCodexHome({
         context: sourceRuntimeContext,
