@@ -7,7 +7,7 @@ import type { Db } from "@paperclipai/db";
 import { expect, test, vi } from "vitest";
 import { callLegacyUntzrTool, legacyUntzrToolDefinitions } from "../untzr-project-tools.js";
 import { createArtifactInstaller } from "./artifact-transfer.js";
-import { downloadUntzrRunInput, prepareUntzrRunInputs, readUntzrRunInputs } from "./untzr-assignment-inputs.js";
+import { downloadUntzrRunInput, prepareUntzrRunInputs, readUntzrRunInputs, submitUntzrRunEvidence } from "./untzr-assignment-inputs.js";
 
 test("the active Untzr assignment preflights and downloads exact bytes through its private broker", async () => {
   const scope = { companyId: "company", issueId: "issue", agentId: "agent", runId: "run", projectId: "project", workspaceId: "workspace" };
@@ -96,3 +96,57 @@ test("the active Untzr assignment preflights and downloads exact bytes through i
     await rm(workspace, { recursive: true, force: true });
   }
 }, 20_000);
+
+test("bound Untzr workspaces use their GitHub App broker even with the production broker configured", async () => {
+  const scope = {
+    companyId: "00000000-0000-4000-8000-000000000001",
+    projectId: "00000000-0000-4000-8000-000000000002",
+    workspaceId: "00000000-0000-4000-8000-000000000003",
+    agentId: "00000000-0000-4000-8000-000000000004",
+    issueId: "issue",
+    runId: "run",
+  };
+  const { companyId, projectId, workspaceId, agentId } = scope;
+  const base = "/api/v1/internal/paperclip/";
+  const local = "http://127.0.0.1:18199" + base;
+  const production = "https://production.example" + base;
+  const env = {
+    PAPERCLIP_GITHUB_APP_PROJECTS: JSON.stringify([{ companyId, projectId, workspaceId, agentIds: [agentId], repositoryId: "1" }]),
+    PAPERCLIP_GITHUB_APP_CREDENTIAL_URL: local + "github-installation-credential",
+    PAPERCLIP_GITHUB_APP_SERVICE_TOKEN: "test-local-github-app-service-token",
+    PAPERCLIP_UNTZR_ASSIGNMENT_CREDENTIAL_URL: production + "github-installation-credential",
+    PAPERCLIP_UNTZR_ASSIGNMENT_SERVICE_TOKEN: "test-production-untzr-service-token",
+  };
+  const fetchInput = vi.fn(async () => Response.json({
+    context: { revision: 17, brief: "Approved brief", documents: [] }, files: [],
+  }));
+  vi.stubGlobal("fetch", fetchInput);
+  try {
+    await expect(readUntzrRunInputs(scope, {}, env)).resolves.toMatchObject({ revision: 17 });
+    expect(fetchInput).toHaveBeenLastCalledWith(new URL(local + "assignment-inputs"), expect.objectContaining({
+      headers: expect.objectContaining({ authorization: "Bearer " + env.PAPERCLIP_GITHUB_APP_SERVICE_TOKEN }),
+    }));
+
+    await expect(readUntzrRunInputs({ ...scope, projectId: "another-project" }, {}, env))
+      .resolves.toMatchObject({ revision: 17 });
+    expect(fetchInput).toHaveBeenLastCalledWith(new URL(production + "assignment-inputs"), expect.objectContaining({
+      headers: expect.objectContaining({ authorization: "Bearer " + env.PAPERCLIP_UNTZR_ASSIGNMENT_SERVICE_TOKEN }),
+    }));
+
+    fetchInput.mockResolvedValueOnce(Response.json({ commentId: 12, fileId: null }));
+    await expect(submitUntzrRunEvidence(scope, { evidenceKey: "check", summary: "Passed" }, env))
+      .resolves.toEqual({ commentId: 12, fileId: null });
+    expect(fetchInput).toHaveBeenLastCalledWith(new URL(local + "assignment-evidence"), expect.objectContaining({
+      headers: expect.objectContaining({ authorization: "Bearer " + env.PAPERCLIP_GITHUB_APP_SERVICE_TOKEN }),
+    }));
+
+    fetchInput.mockClear();
+    await expect(readUntzrRunInputs({ ...scope, workspaceId: "another-workspace" }, {}, env))
+      .rejects.toThrow("approved project workspace and agent");
+    await expect(readUntzrRunInputs({ ...scope, agentId: "another-agent" }, {}, env))
+      .rejects.toThrow("approved project workspace and agent");
+    expect(fetchInput).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
