@@ -5,9 +5,9 @@ import { conflict, forbidden } from "../errors.js";
 import { documentService } from "./documents.js";
 import { hasUntzrApprovedInputs, prepareUntzrRunInputs } from "./native-runtime/untzr-assignment-inputs.js";
 import { completeAssignedIssue } from "./untzr-source-handoff.js";
+import { UNTZR_RUN_REPORT_KEY } from "./untzr-run-report-key.js";
 
 export const UNTZR_RUN_REPORT = "save_untzr_run_report";
-export const UNTZR_RUN_REPORT_KEY = "untzr-run-report";
 const reportSchema = z.object({ summary: z.string().trim().min(1).max(5000) }).strict();
 export const untzrRunReportDefinition = {
   name: UNTZR_RUN_REPORT,
