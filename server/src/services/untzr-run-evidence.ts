@@ -30,7 +30,7 @@ export async function saveUntzrRunEvidence(db: Db, binding: Binding, raw: unknow
   if (!scope) throw forbidden("This run has no approved Untzr assignment.");
   const root = await localWorkspaceRoot(db, scope);
   const outputSecrets = await createRunOutputSecretStore(db).valuesForRun(binding.companyId, binding.runId);
-  const secrets = (await createRunSecretRedactionRegistry(db).valuesForRun(binding.companyId, binding.runId, null)).values;
+  const secrets = await createRunSecretRedactionRegistry(db).redactionValuesForRun(binding.companyId, binding.runId);
   const redact = (value: string) => redactRegisteredSecretValues(value, [...outputSecrets, ...secrets])
     .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
     .replace(/(\b(?:api[_-]?key|access[_-]?token|password|client[_-]?secret)\s*[:=]\s*)\S+/gi, "$1[REDACTED]");

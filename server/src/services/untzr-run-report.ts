@@ -38,7 +38,9 @@ export async function saveUntzrRunReport(db: Db, binding: RunBinding, raw: unkno
     const documents = documentService(tx);
     const existing = await documents.getIssueDocumentByKey(issue.id, UNTZR_RUN_REPORT_KEY);
     if (existing) {
-      const receipt = await documents.getIssueDocumentRevision(issue.id, UNTZR_RUN_REPORT_KEY, existing.latestRevisionId);
+      const receipt = existing.latestRevisionId
+        ? await documents.getIssueDocumentRevision(issue.id, UNTZR_RUN_REPORT_KEY, existing.latestRevisionId)
+        : null;
       if (receipt?.isLatest && receipt.createdByRunId === binding.runId && receipt.createdByAgentId === binding.agentId
         && !receipt.createdByUserId && receipt.body === body && issue.status === "done") {
         return { issueId: issue.id, runId: binding.runId, revisionId: receipt.id, status: issue.status };
