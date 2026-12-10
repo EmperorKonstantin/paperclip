@@ -17,7 +17,7 @@ import { issueService } from "../services/issues.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { assertUntzrExecution, authenticateUntzr, resolveUntzrScope, supportsUntzrAssignmentAdapter, untzrExecutionSchema,
-  untzrProviderSchema, untzrPublicationSchema, untzrSubjectSchema } from "../services/untzr-execution.js";
+  untzrProviderSchema, untzrPublicationSchema, untzrReadOnlySchema, untzrSubjectSchema } from "../services/untzr-execution.js";
 
 const uuid = z.string().uuid();
 const context = z.object({ subject: untzrSubjectSchema, companyId: uuid, projectId: uuid }).strict();
@@ -36,6 +36,7 @@ const launch = context.extend({
   deferStart: z.literal("true").optional(),
   agentId: uuid, requestId: handoffRequestId,
   title: z.string().trim().min(1).max(240), description: z.string().max(100_000).optional(),
+  readOnly: untzrReadOnlySchema.optional(),
   taskBranch: untzrPublicationSchema.shape.taskBranch.optional(),
   startingCommit: untzrPublicationSchema.shape.startingCommit.optional(),
   repositoryId: z.string().regex(/^[1-9][0-9]{0,19}$/).optional(),
@@ -45,7 +46,8 @@ const launch = context.extend({
 }).refine(body => (body.taskBranch === undefined) === (body.startingCommit === undefined) &&
     (body.repositoryId === undefined) === (body.workspaceId === undefined) &&
     (!body.predecessorIssueId || Boolean(body.taskBranch)) && (!body.followUp || Boolean(body.predecessorIssueId)) &&
-    (!body.deferStart || Boolean(body.subscriptionGeneration && body.taskBranch && body.repositoryId)), {
+    (!body.readOnly || Boolean(body.repositoryId && !body.taskBranch && !body.predecessorIssueId)) &&
+    (!body.deferStart || Boolean(body.repositoryId && (body.readOnly || (body.subscriptionGeneration && body.taskBranch)))), {
   message: "Publisher launches require the approved repository, workspace, branch and starting commit. Follow-ups also require a predecessor.",
 });
 const activationRequest = context.extend({
@@ -326,6 +328,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     }
     const parsed = untzrExecutionSchema.safeParse({ ...scope, provider: body.provider, method: metadata.data.method,
       connectionId: body.connectionId, grantId: body.grantId, authorizationGeneration: grant?.providerTenant?.authorizationGeneration,
+      readOnly: body.readOnly,
       publication: body.taskBranch ? {
         taskBranch: body.taskBranch, startingCommit: body.startingCommit, predecessorIssueId: body.predecessorIssueId,
         implementerAgentId: prior ? priorPublication?.implementerAgentId : body.agentId,
@@ -349,11 +352,12 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
         projectId: scope.projectId, projectWorkspaceId: scope.workspaceId, assigneeAgentId: body.agentId,
         responsibleUserId: scope.userId, trustExplicitResponsibleUserId: true, createdByUserId: scope.userId,
         title: body.title, description: body.description, status: body.deferStart ? "backlog" : "todo", untzrExecution: execution,
+        ...(body.readOnly ? { executionPolicy: { unattended: true, untzrReportOnly: true } } : {}),
         workspaceSelection: { kind: "configured_source", projectWorkspaceId: scope.workspaceId, mode: "managed_isolated" },
         workspaceSelectionActor: { type: "board", source: "session", userId: scope.userId, isInstanceAdmin: false },
         idempotencyKey: handoffId, originFingerprint: fingerprint, onDeduplicated: () => { reused = true; },
         assertCanCreateIssue: () => {
-          if (body.taskBranch && !body.repositoryId)
+          if ((body.taskBranch || body.readOnly) && !body.repositoryId)
             throw unprocessable("Publisher launches require the approved repository and workspace");
         },
         assertCanReuseIssue: async item => {
@@ -368,6 +372,8 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
               pinned.data.connectionId !== body.connectionId || pinned.data.grantId !== body.grantId ||
               pinned.data.method !== execution.method ||
               pinned.data.authorizationGeneration !== execution.authorizationGeneration ||
+              pinned.data.readOnly?.purpose !== execution.readOnly?.purpose ||
+              pinned.data.readOnly?.commit !== execution.readOnly?.commit ||
               pinned.data.publication?.taskBranch !== execution.publication?.taskBranch ||
               pinned.data.publication?.startingCommit !== execution.publication?.startingCommit ||
               pinned.data.publication?.predecessorIssueId !== execution.publication?.predecessorIssueId ||
@@ -404,7 +410,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
       .where(and(eq(issues.id, body.issueId), eq(issues.companyId, scope.companyId), eq(issues.projectId, scope.projectId),
         eq(issues.projectWorkspaceId, scope.workspaceId), eq(issues.responsibleUserId, scope.userId)));
     const execution = untzrExecutionSchema.safeParse(row?.execution);
-    if (!row || !execution.success || execution.data.subject !== scope.subject || execution.data.method !== "subscription") {
+    if (!row || !execution.success || execution.data.subject !== scope.subject || (execution.data.method !== "subscription" && !execution.data.readOnly)) {
       throw forbidden("The issue does not match the approved Codex assignment");
     }
     await assertUntzrExecution(db, execution.data, { ...scope, agentId: row.agent.id,

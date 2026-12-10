@@ -1045,9 +1045,14 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
     schemaVersion: 1, remoteLookup: "not_attempted", authLookup: "not_requested", fetch: "not_attempted",
   };
   const remoteTracking = parseRemoteTrackingRef(baseRef);
-  if (!remoteTracking) return { warnings: [], diagnostic };
+  const exactCommit = resolveGitAuth?.requireScopedCheckout && resolveGitAuth.expectedCheckout?.sha === baseRef
+    && /^[a-f0-9]{40}$/.test(baseRef);
+  if (!remoteTracking && !exactCommit) return { warnings: [], diagnostic };
+  const remote = remoteTracking?.remote ?? "origin";
+  const refspec = remoteTracking
+    ? `+refs/heads/${remoteTracking.branch}:refs/remotes/${remote}/${remoteTracking.branch}` : baseRef;
 
-  const remoteUrl = await runGit(["remote", "get-url", remoteTracking.remote], repoRoot)
+  const remoteUrl = await runGit(["remote", "get-url", remote], repoRoot)
     .then((value) => {
       diagnostic.remoteLookup = value.trim() ? "resolved" : "empty";
       return value.trim() || null;
@@ -1071,8 +1076,8 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
       "fetch",
       "--prune",
       ...(resolveGitAuth?.requireScopedCheckout ? ["--no-recurse-submodules"] : []),
-      remoteTracking.remote,
-      `+refs/heads/${remoteTracking.branch}:refs/remotes/${remoteTracking.remote}/${remoteTracking.branch}`,
+      remote,
+      refspec,
     ], repoRoot, {
       ...(auth ? { env: { ...process.env, ...auth.env } } : {}),
       observe: (proc) => {
@@ -1087,7 +1092,7 @@ async function refreshRemoteTrackingBaseRefWithDiagnostic(
         // clone failure marker and never changes reporting or ref validation.
         const failure = Object.assign(new Error(), { code: proc.code, stderr: proc.stderr });
         diagnostic.fetchFailureKind = classifyGitCloneFailure(remoteUrl, failure)?.reason ?? "unknown";
-        if (proc.code === 128 && !proc.stdout.trim() &&
+        if (remoteTracking && proc.code === 128 && !proc.stdout.trim() &&
             proc.stderr.trim() === `fatal: couldn't find remote ref refs/heads/${remoteTracking.branch}`) {
           diagnostic.fetchFailureKind = "remote_ref_not_found";
         }

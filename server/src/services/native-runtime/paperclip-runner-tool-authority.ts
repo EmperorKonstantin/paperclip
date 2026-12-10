@@ -70,6 +70,7 @@ import { basename } from "node:path";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { getStorageService } from "../../storage/index.js";
 import { submitUntzrSource } from "../untzr-source-handoff.js";
+import { saveUntzrRunReport, UNTZR_RUN_REPORT, untzrRunReportDefinition } from "../untzr-run-report.js";
 import type { StorageService } from "../../storage/types.js";
 import { assetService } from "../assets.js";
 import { canActorReadAssetContent } from "../asset-content-access.js";
@@ -248,6 +249,7 @@ type Binding = {
   responsibilitiesEnabled?: boolean;
   workspaceRoot?: string;
   untzrInputs?: UntzrRunScope;
+  untzrReportOnly?: boolean;
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
   dotRuntime?: boolean;
@@ -475,6 +477,7 @@ export class PaperclipRunnerToolAuthority {
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.binding.untzrInputs && workMode === "standard") {
       definitions.push(untzrInputDefinitions[0]!);
+      if (this.binding.untzrReportOnly) definitions.push(untzrRunReportDefinition);
       if (this.binding.workspaceRoot && (this.binding.executionTargetKind === "remote"
         ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(untzrInputDefinitions[1]!);
     }
@@ -486,7 +489,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
     definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled),
-      untzrSource: !this.binding.firstPartyOnly && !this.binding.nativeReview && !this.binding.museRuntime &&
+      untzrSource: !this.binding.untzrReportOnly && !this.binding.firstPartyOnly && !this.binding.nativeReview && !this.binding.museRuntime &&
         this.binding.executionTargetKind !== "remote" && !!this.binding.workspaceRoot, mode: workMode }));
     const connectionTools = this.binding.firstPartyOnly ? [] : [...RUNTIME_CONNECTION_TOOL_DEFINITIONS,
       ...(this.binding.connectorAssignments ?? []).flatMap((assignment) => assignment.tools)];
@@ -790,6 +793,12 @@ export class PaperclipRunnerToolAuthority {
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
+    if (call.tool === UNTZR_RUN_REPORT) {
+      if (!this.binding.untzrInputs || !this.binding.untzrReportOnly) throw forbidden("Report completion is unavailable to this run");
+      await this.#boundContext({ tool: call.tool });
+      await this.binding.assertBridgeAuthority?.();
+      return saveUntzrRunReport(this.db, this.binding, call.arguments);
+    }
     if (call.tool === READ_UNTZR_INPUTS || call.tool === DOWNLOAD_UNTZR_INPUT) return this.#untzrInput(call);
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);

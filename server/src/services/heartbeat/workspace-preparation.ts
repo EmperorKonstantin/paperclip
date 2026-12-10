@@ -214,6 +214,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const { run, agent, controllerLease, nativeRunnerPreparationSpans } = input;
   const providerApiPlacement = resolveProviderApiPlacement(input);
   const fresh = input.task.freshWorkspace?.mode === "fresh_isolated_workspace";
+  const selected = input.task.workspaceSelection?.selection;
+  if (fresh && selected?.kind === "existing") {
+    throw new WorkspaceValidationFailure("Retry cannot replace the task's selected workspace.", {
+      reason: "retry_selected_workspace_unavailable",
+      workspaceId: selected.workspaceId,
+    });
+  }
   const timeWorkspace = createHeartbeatPreparationTiming(run.id);
   const {
     issueRef,
@@ -244,10 +251,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const { configSnapshot, secretManifest } = input.config;
   const untzrBinding = issueId ? await readUntzrIssueExecution(db, agent.companyId, issueId) : null;
   const publication = untzrBinding?.execution.publication;
+  const readOnlyCommit = untzrBinding?.execution.readOnly?.commit;
   const expectedCheckout = publication ? {
     baseRef: `refs/remotes/origin/${publication.taskBranch}`,
     sha: publication.startingCommit,
-  } : undefined;
+  } : readOnlyCommit ? { baseRef: readOnlyCommit, sha: readOnlyCommit } : undefined;
   const mergedConfig = expectedCheckout ? {
     ...input.config.mergedConfig,
     workspaceStrategy: {
@@ -1155,8 +1163,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }),
     },
   ));
-  if (publication && (remoteAuthority || pluginPrepared || executionWorkspace.strategy !== "git_worktree" ||
-      executionWorkspace.baseRefSha !== publication.startingCommit)) {
+  if (expectedCheckout && (remoteAuthority || pluginPrepared || executionWorkspace.strategy !== "git_worktree" ||
+      executionWorkspace.baseRefSha !== expectedCheckout.sha)) {
     throw new WorkspaceValidationFailure("The managed Git checkout does not match the approved Untzr starting commit.",
       { reason: "untzr_starting_commit_mismatch" });
   }
