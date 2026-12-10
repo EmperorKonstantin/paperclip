@@ -800,6 +800,7 @@ export interface QualityReviewBinding {
 
 export interface IssueExecutionPolicy {
   unattended?: boolean;
+  untzrReportOnly?: boolean;
   mode: IssueExecutionPolicyMode;
   requiredQualityReview?: RequiredQualityReview;
   commentRequired: boolean;

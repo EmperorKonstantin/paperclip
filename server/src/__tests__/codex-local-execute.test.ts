@@ -324,7 +324,7 @@ describe("codex execute", () => {
       expect(configText).toContain('url = "http://paperclip.local:3100/api/tool-gateway/gateways/gateway-1/mcp"');
       expect(configText).toContain('Authorization = "Bearer pcgw_secret-managed-token"');
       const approvedTools = hasCheckout
-        ? ["read_untzr_assignment_inputs", "download_untzr_assignment_input",
+        ? ["read_untzr_assignment_inputs", "download_untzr_assignment_input", "save_untzr_run_report", "save_untzr_run_evidence",
           "submit_untzr_source", "finish_untzr_implementation", "record_untzr_stage_result", "submit_untzr_draft_result"]
         : ["submit_untzr_draft_result"];
       const approval = `tools = { ${approvedTools.map((name) => `${name} = { approval_mode = "approve" }`).join(", ")} }`;

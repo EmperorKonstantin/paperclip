@@ -1,3 +1,4 @@
+import { UNTZR_RUN_REPORT_KEY } from "../services/untzr-run-report-key.js";
 import { readIssueGithubHandoff, releaseIssueGithubHandoff, reserveIssueGithubHandoff } from "../services/issue-github-handoff.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -11692,6 +11693,9 @@ export function issueRoutes(
       }
 
       const actor = getActorInfo(req);
+      if (keyParsed.data === UNTZR_RUN_REPORT_KEY) {
+        throw forbidden("Untzr run report receipts are written by the assigned runner.");
+      }
       const signedUntzrSource = Boolean(issue.untzrExecution && keyParsed.data === "untzr-source");
       if (signedUntzrSource && (actor.actorSource !== "agent_jwt" || !actor.runId)) {
         throw forbidden("Untzr source reports require the authenticated active task run");
@@ -12022,6 +12026,9 @@ export function issueRoutes(
       const actor = getActorInfo(req);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+      if (keyParsed.data === UNTZR_RUN_REPORT_KEY) {
+        throw forbidden("Untzr run report receipts are written by the assigned runner.");
+      }
       const result = await documentsSvc.restoreIssueDocumentRevision({
         issueId: issue.id,
         key: keyParsed.data,
@@ -12168,6 +12175,9 @@ export function issueRoutes(
     }
     const referenceSummaryBefore =
       await issueReferencesSvc.listIssueReferenceSummary(issue.id);
+    if (keyParsed.data === UNTZR_RUN_REPORT_KEY) {
+      throw forbidden("Untzr run report receipts are written by the assigned runner.");
+    }
     const removed = await documentsSvc.deleteIssueDocument(
       issue.id,
       keyParsed.data,
@@ -13453,6 +13463,7 @@ export function issueRoutes(
         ),
         actor.actorType,
       );
+      if (executionPolicy?.untzrReportOnly) assertBoard(req);
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -13858,6 +13869,7 @@ export function issueRoutes(
         ),
         actor.actorType,
       );
+      if (executionPolicy?.untzrReportOnly) assertBoard(req);
       await assertCanManageIssueMonitor(
         access,
         req,
@@ -15440,6 +15452,9 @@ export function issueRoutes(
           : previousExecutionPolicy;
       if (normalizedAssigneeAgentId !== undefined) {
         updateFields.assigneeAgentId = normalizedAssigneeAgentId;
+      }
+      if (Boolean(previousExecutionPolicy?.untzrReportOnly) !== Boolean(nextExecutionPolicy?.untzrReportOnly)) {
+        assertBoard(req);
       }
       const monitorChanged =
         monitorPoliciesEqual(previousExecutionPolicy, nextExecutionPolicy) ===

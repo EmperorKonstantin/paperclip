@@ -1,9 +1,11 @@
 import { Router } from "express";
-import { eq } from "drizzle-orm";
-import { companies, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { callLegacyUntzrTool, legacyUntzrToolDefinitions } from "../services/untzr-project-tools.js";
+import { allowsUntzrRunReport, saveUntzrRunReport, UNTZR_RUN_REPORT, untzrRunReportDefinition } from "../services/untzr-run-report.js";
+import { saveUntzrRunEvidence, UNTZR_RUN_EVIDENCE, untzrRunEvidenceDefinition } from "../services/untzr-run-evidence.js";
 import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
@@ -29,6 +31,8 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const approvedInputs = legacyUntzrToolDefinitions(context.run, context.issue);
     const definitions = [
       ...approvedInputs,
+      ...(approvedInputs.length ? [untzrRunEvidenceDefinition] : []),
+      ...(allowsUntzrRunReport(context.issue) ? [untzrRunReportDefinition] : []),
       ...projectToolDefinitions(context.issue.workMode, true),
       ...(canSubmitUntzrDraft(context.issue, context.run.agentId) ? [untzrDraftResultToolDefinition] : []),
       ...(sourceAvailable ? [untzrSourceToolDefinition, untzrFinishToolDefinition] : []),
@@ -51,6 +55,23 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
               ? await recordUntzrStageResult(db, binding, params.arguments)
               : await runUntzrLocalCheck(db, binding, params.arguments);
         return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      }
+      if (params.name === UNTZR_RUN_REPORT || params.name === UNTZR_RUN_EVIDENCE) {
+        const save = params.name === UNTZR_RUN_REPORT ? saveUntzrRunReport : saveUntzrRunEvidence;
+        const binding = { companyId: context.run.companyId, issueId: context.issue.id,
+          agentId: context.run.agentId, runId: context.run.id };
+        try {
+          const result = await save(db, binding, params.arguments);
+          return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+        } catch (error) {
+          // Keep the blocked capability readable after the run process and workspace end.
+          await db.update(heartbeatRuns).set({ contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)
+            || '{"untzrResultDeliveryBlocked":true}'::jsonb` }).where(and(
+              eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
+              eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
+            ));
+          throw error;
+        }
       }
       if (approvedInputs.some(tool => tool.name === params.name)) {
         res.set("Cache-Control", "private, no-store");

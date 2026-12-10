@@ -113,7 +113,7 @@ export async function runUntzrLocalCheck(db: Db, binding: RunBinding, arguments_
   }, { environment: prepared.environment, readOnlyRoot: prepared.readOnlyRoot });
 }
 
-async function completeAssignedIssue(tx: Db, issue: typeof issues.$inferSelect, binding: RunBinding) {
+export async function completeAssignedIssue(tx: Db, issue: typeof issues.$inferSelect, binding: RunBinding) {
   const updated = await issueService(tx).update(issue.id, {
     status: "done", companyGuard: binding.companyId, actorAgentId: binding.agentId, actorRunId: binding.runId,
     expectedExecutionLock: { executionRunId: issue.executionRunId, checkoutRunId: issue.checkoutRunId },

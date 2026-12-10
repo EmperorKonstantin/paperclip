@@ -16,7 +16,7 @@ export function legacyUntzrToolDefinitions(run: ToolRun, issue: ToolIssue) {
     && hasUntzrApprovedInputs(issue.description) ? untzrInputDefinitions : [];
 }
 
-async function localWorkspaceRoot(db: Db, scope: UntzrRunScope): Promise<string> {
+export async function localWorkspaceRoot(db: Db, scope: UntzrRunScope): Promise<string> {
   const [row] = await db.select({ workspace: executionWorkspaces }).from(executionWorkspaces)
     .innerJoin(issues, and(
       eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId),

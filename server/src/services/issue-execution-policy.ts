@@ -398,13 +398,14 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
   const authorizationPolicy = parsed.data.authorizationPolicy;
 
   if (stages.length === 0 && !monitor && !reviewPreset && !authorizationPolicy
-    && parsed.data.maxReviewRounds == null && !parsed.data.requiredQualityReview && !parsed.data.unattended) return null;
+    && parsed.data.maxReviewRounds == null && !parsed.data.requiredQualityReview && !parsed.data.unattended && !parsed.data.untzrReportOnly) return null;
 
   return {
     mode: parsed.data.mode ?? "normal",
     commentRequired: true,
     stages,
     ...(parsed.data.unattended ? { unattended: true } : {}),
+    ...(parsed.data.untzrReportOnly ? { untzrReportOnly: true } : {}),
     ...(parsed.data.requiredQualityReview ? { requiredQualityReview: parsed.data.requiredQualityReview } : {}),
     ...(monitor ? { monitor } : {}),
     ...(reviewPreset ? { reviewPreset } : {}),
