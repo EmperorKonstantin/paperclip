@@ -160,3 +160,19 @@ export async function downloadUntzrRunInput(scope: UntzrRunScope, raw: unknown, 
   await install({ destination, bytes, byteSize: input.size, sha256, authorize, verifyOnly });
   return { fileId, destination, byteSize: input.size, sha256, contentTrust: "untrusted_attachment" };
 }
+
+export async function submitUntzrRunEvidence(scope: UntzrRunScope, payload: {
+  evidenceKey: string; summary: string; file?: { name: string; mediaType: string; sha256: string; data: string };
+}, env = process.env) {
+  const { endpoint, token } = broker(env);
+  const response = await fetch(new URL("./assignment-evidence", endpoint), {
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify({ ...scope, ...payload }),
+  }).catch(() => { throw new Error("Evidence delivery could not reach Untzr. Check the assignment connection and retry with the same key."); });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error("Untzr rejected evidence delivery (HTTP " + response.status + "). Check the active assignment and evidence key.");
+  }
+  return z.object({ commentId: z.number().int().positive(), fileId: z.number().int().positive().nullable() }).parse(await response.json());
+}

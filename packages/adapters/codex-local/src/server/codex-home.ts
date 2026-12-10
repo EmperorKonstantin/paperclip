@@ -364,7 +364,7 @@ function buildManagedMcpBlock(input: {
     const approvedTools: string[] = [];
     if (gateway.approveUntzrInputs) {
       lines.push("required = true");
-      approvedTools.push("read_untzr_assignment_inputs", "download_untzr_assignment_input", "save_untzr_run_report");
+      approvedTools.push("read_untzr_assignment_inputs", "download_untzr_assignment_input", "save_untzr_run_report", "save_untzr_run_evidence");
     }
     if (gateway.approveUntzrHandoff) {
       approvedTools.push("submit_untzr_source", "finish_untzr_implementation", "record_untzr_stage_result");
