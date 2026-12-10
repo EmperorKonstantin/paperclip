@@ -12042,6 +12042,14 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   method: "post",
+  path: "/api/issues/{id}/untzr-report-only",
+  tags: ["issues"],
+  summary: "Approve report-only retry for a blocked Untzr assignment before source handoff",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registerCurrentRoute({
+  method: "post",
   path: "/api/issues/{id}/retry",
   tags: ["issues"],
   summary: "Request one durable task retry from current input and preserved results",

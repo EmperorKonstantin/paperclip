@@ -10109,6 +10109,19 @@ export function issueRoutes(
     });
   });
 
+  router.post("/issues/:id/untzr-report-only", async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const decision = await decideIssueAccess(req, issue, "issue:mutate");
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    if (!req.actor.userId || !issue.assigneeAgentId) throw forbidden("An owner and an assigned agent are required.");
+    const { approveUntzrRunReport } = await import("../services/untzr-run-report.js");
+    const approval = await approveUntzrRunReport(db, { companyId: issue.companyId, issueId: issue.id,
+      agentId: issue.assigneeAgentId, userId: req.actor.userId });
+    res.json(approval);
+  });
+
   router.post("/issues/:id/retry", validate(taskRetrySchema), async (req, res) => {
     // An agent holding a board user's tasks:retry grant presses Retry as that
     // person, so the person's gates apply, within a per-task daily cap.

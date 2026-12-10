@@ -50,7 +50,7 @@ async function authorizeUntzrCheckout(tx: Db, binding: RunBinding, lock: boolean
   const [issue] = await (lock ? issueQuery.for("update") : issueQuery);
   const execution = untzrExecutionSchema.safeParse(issue?.untzrExecution);
   if (!issue || !execution.success || !execution.data.publication || !issue.executionWorkspaceId ||
-      issue.workMode !== "standard" || !["todo", "in_progress"].includes(issue.status) ||
+      issue.executionPolicy?.untzrReportOnly || issue.workMode !== "standard" || !["todo", "in_progress"].includes(issue.status) ||
       issue.assigneeAgentId !== binding.agentId || issue.executionRunId !== binding.runId) {
     throw forbidden("Untzr source requires an active assignment with an approved repository checkout.");
   }

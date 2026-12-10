@@ -16908,7 +16908,7 @@ async function createRunnerdBackendWithinSessionClaim(
     ? await readUntzrIssueExecution(input.db, input.execution.binding.companyId, input.execution.binding.issueId)
     : null;
   const publication = execution?.execution.publication;
-  const projectToolchains = execution && publication && input.execution.workspace.cwd
+  const projectToolchains = execution && publication && !execution.reportOnly && input.execution.workspace.cwd
     ? await prepareUntzrProjectToolchains({
         cwd: input.execution.workspace.cwd!, commit: publication.startingCommit,
         companyId: execution.execution.companyId, projectId: execution.execution.projectId,
