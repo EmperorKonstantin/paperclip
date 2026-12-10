@@ -19,12 +19,13 @@ export const untzrRunReportDefinition = {
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
 
-type ReportAssignment = Pick<typeof issues.$inferSelect, "description" | "executionPolicy"> & {
-  untzrExecution?: { publication?: { predecessorIssueId?: string } } | null;
-};
+function hasPublicationPredecessor(publication: unknown) {
+  return Boolean(publication && typeof publication === "object" && "predecessorIssueId" in publication
+    && publication.predecessorIssueId);
+}
 
-export function allowsUntzrRunReport(issue: ReportAssignment) {
-  return issue.executionPolicy?.untzrReportOnly === true && !issue.untzrExecution?.publication?.predecessorIssueId
+export function allowsUntzrRunReport(issue: Pick<typeof issues.$inferSelect, "description" | "executionPolicy" | "untzrExecution">) {
+  return issue.executionPolicy?.untzrReportOnly === true && !hasPublicationPredecessor(issue.untzrExecution?.publication)
     && hasUntzrApprovedInputs(issue.description);
 }
 
@@ -39,7 +40,7 @@ export async function approveUntzrRunReport(db: Db, scope: {
       throw forbidden("This issue has no matching approved Untzr assignment.");
     }
     if (issue.status !== "blocked" || issue.executionRunId || issue.checkoutRunId ||
-        issue.untzrExecution?.publication?.predecessorIssueId ||
+        hasPublicationPredecessor(issue.untzrExecution?.publication) ||
         await documentService(tx).getIssueDocumentByKey(issue.id, "untzr-source")) {
       throw conflict("Report-only retry requires a blocked assignment before source handoff.");
     }
@@ -48,7 +49,7 @@ export async function approveUntzrRunReport(db: Db, scope: {
     const updated = await issueService(tx).update(issue.id, {
       companyGuard: scope.companyId,
       actorUserId: scope.userId,
-      executionPolicy,
+      executionPolicy: { ...executionPolicy },
       description: (issue.description ?? "") + "\n\nUse save_untzr_run_report to submit the report and finish this read-only assignment.",
       expectedExecutionLock: { executionRunId: null, checkoutRunId: null },
     }, tx);
