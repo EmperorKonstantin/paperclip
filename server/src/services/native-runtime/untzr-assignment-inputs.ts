@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
+import { githubAppProjectBinding } from "../github-app-credentials.js";
+import { untzrAssignmentBroker } from "../github-checkout-broker.js";
 import { downloadArtifactSchema, type ArtifactInstaller } from "./artifact-transfer.js";
 
 const manifestLimit = 4 * 1024 * 1024;
@@ -49,10 +51,15 @@ type RunBinding = { companyId: string; issueId: string; agentId: string; runId: 
 export type UntzrRunScope = RunBinding & { projectId: string; workspaceId: string };
 type Manifest = z.infer<typeof manifestSchema>;
 
-function broker(env: NodeJS.ProcessEnv) {
-  const raw = env.PAPERCLIP_UNTZR_ASSIGNMENT_CREDENTIAL_URL ?? env.PAPERCLIP_GITHUB_APP_CREDENTIAL_URL;
-  const token = env.PAPERCLIP_UNTZR_ASSIGNMENT_SERVICE_TOKEN ?? env.PAPERCLIP_GITHUB_APP_SERVICE_TOKEN;
-  const base = URL.canParse(raw ?? "") ? new URL(raw!) : null;
+function broker(scope: UntzrRunScope, env: NodeJS.ProcessEnv) {
+  const binding = githubAppProjectBinding(scope.companyId, scope.projectId, env);
+  if (binding && (scope.workspaceId !== binding.workspaceId || !binding.agentIds.includes(scope.agentId))) {
+    throw new Error("Untzr inputs and evidence require the approved project workspace and agent.");
+  }
+  const { endpoint, serviceToken: token } = binding
+    ? { endpoint: env.PAPERCLIP_GITHUB_APP_CREDENTIAL_URL ?? "", serviceToken: env.PAPERCLIP_GITHUB_APP_SERVICE_TOKEN ?? "" }
+    : untzrAssignmentBroker(env);
+  const base = URL.canParse(endpoint) ? new URL(endpoint) : null;
   if (!base || (base.protocol !== "https:" && !(base.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(base.hostname)))
     || base.username || base.password || base.search || base.hash || !/^[A-Za-z0-9._~-]{32,1024}$/.test(token ?? "")) {
     throw new Error("Untzr input broker configuration is unavailable. Check the server-side assignment connection.");
@@ -61,7 +68,7 @@ function broker(env: NodeJS.ProcessEnv) {
 }
 
 async function request(scope: UntzrRunScope, env: NodeJS.ProcessEnv, input?: z.infer<typeof file>) {
-  const { endpoint, token } = broker(env);
+  const { endpoint, token } = broker(scope, env);
   const signal = AbortSignal.timeout(15_000);
   const response = await fetch(endpoint, {
     method: "POST",
@@ -164,7 +171,7 @@ export async function downloadUntzrRunInput(scope: UntzrRunScope, raw: unknown, 
 export async function submitUntzrRunEvidence(scope: UntzrRunScope, payload: {
   evidenceKey: string; summary: string; file?: { name: string; mediaType: string; sha256: string; data: string };
 }, env = process.env) {
-  const { endpoint, token } = broker(env);
+  const { endpoint, token } = broker(scope, env);
   const response = await fetch(new URL("./assignment-evidence", endpoint), {
     method: "POST", redirect: "error", signal: AbortSignal.timeout(30_000),
     headers: { authorization: "Bearer " + token, "content-type": "application/json" },
