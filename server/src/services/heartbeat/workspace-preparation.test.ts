@@ -242,7 +242,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       providerType: "git_worktree", strategyType: "git_worktree", mode: "isolated_workspace", status: "active",
     }).returning();
     await db.update(issues).set({ executionWorkspaceId: workspace.id, executionWorkspacePreference: "reuse_existing",
-      workspaceSelection: { kind: "existing", workspaceId: workspace.id } }).where(eq(issues.id, issue.id));
+      workspaceSelection: { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: workspace.id } } }).where(eq(issues.id, issue.id));
     const [stopped] = await db.insert(heartbeatRuns).values({
       companyId: issue.companyId, agentId: input.agent.id, issueId: issue.id, status: "cancelled",
       finishedAt: new Date(), contextSnapshot: { issueId: issue.id, executionWorkspaceId: workspace.id },
@@ -269,7 +269,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
       projectWorkspaceId: issue.projectWorkspaceId, name: "Pinned workspace", cwd: source,
       providerType: "git_worktree", strategyType: "git_worktree", mode: "isolated_workspace", status: "active",
     }).returning();
-    input.task.workspaceSelection = { kind: "existing", workspaceId: workspace.id };
+    input.task.workspaceSelection = { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: workspace.id } };
     const [bound] = await db.update(issues).set({ executionWorkspaceId: workspace.id,
       executionWorkspacePreference: "reuse_existing", workspaceSelection: input.task.workspaceSelection })
       .where(eq(issues.id, issue.id)).returning();

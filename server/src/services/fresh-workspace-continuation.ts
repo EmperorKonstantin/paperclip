@@ -159,7 +159,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   // A stage can deliberately run in a sibling implementation's workspace.
   // Its recorded selection and the stopped run must name the same binding.
   const selectedForStage = workspace && bound.preference === "reuse_existing" &&
-    bound.selection?.kind === "existing" && bound.selection.workspaceId === workspace.id &&
+    bound.selection?.selection?.kind === "existing" && bound.selection.selection.workspaceId === workspace.id &&
     workspace.projectId === bound.projectId && workspace.projectWorkspaceId === bound.projectWorkspaceId &&
     input.source.contextSnapshot?.executionWorkspaceId === workspace.id;
   if (!workspace || !workspace.sourceIssueId || (!selectedForStage && workspace.sourceIssueId !== input.issueId) ||
