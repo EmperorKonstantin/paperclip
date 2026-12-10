@@ -25,7 +25,8 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     if (method === "initialize") return send({ protocolVersion: "2025-03-26", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "paperclip-project-tools", version: "1" } });
     if (method === "notifications/initialized") return res.status(202).end();
     const execution = untzrExecutionSchema.safeParse(context.issue.untzrExecution);
-    const publication = execution.success && context.issue.workMode === "standard" ? execution.data.publication : undefined;
+    const publication = execution.success && context.issue.workMode === "standard" && !context.issue.executionPolicy?.untzrReportOnly
+      ? execution.data.publication : undefined;
     const stageAvailable = Boolean(publication?.predecessorIssueId && publication.implementerAgentId);
     const sourceAvailable = Boolean(publication && (!stageAvailable || publication.implementerAgentId === context.run.agentId));
     const approvedInputs = legacyUntzrToolDefinitions(context.run, context.issue);

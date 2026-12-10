@@ -3,6 +3,8 @@ import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { conflict, forbidden } from "../errors.js";
 import { documentService } from "./documents.js";
+import { normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
+import { issueService } from "./issues.js";
 import { hasUntzrApprovedInputs, prepareUntzrRunInputs } from "./native-runtime/untzr-assignment-inputs.js";
 import { completeAssignedIssue } from "./untzr-source-handoff.js";
 import { UNTZR_RUN_REPORT_KEY } from "./untzr-run-report-key.js";
@@ -17,9 +19,42 @@ export const untzrRunReportDefinition = {
 
 type RunBinding = { companyId: string; issueId: string; agentId: string; runId: string };
 
-export function allowsUntzrRunReport(issue: Pick<typeof issues.$inferSelect, "description" | "executionPolicy" | "untzrExecution">) {
-  return issue.executionPolicy?.untzrReportOnly === true && !issue.untzrExecution?.publication
+type ReportAssignment = Pick<typeof issues.$inferSelect, "description" | "executionPolicy"> & {
+  untzrExecution?: { publication?: { predecessorIssueId?: string } } | null;
+};
+
+export function allowsUntzrRunReport(issue: ReportAssignment) {
+  return issue.executionPolicy?.untzrReportOnly === true && !issue.untzrExecution?.publication?.predecessorIssueId
     && hasUntzrApprovedInputs(issue.description);
+}
+
+export async function approveUntzrRunReport(db: Db, scope: {
+  companyId: string; issueId: string; agentId: string; userId: string;
+}) {
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, scope.companyId),
+      eq(issues.id, scope.issueId))).for("update");
+    if (!issue || issue.assigneeAgentId !== scope.agentId || !hasUntzrApprovedInputs(issue.description)) {
+      throw forbidden("This issue has no matching approved Untzr assignment.");
+    }
+    if (issue.status !== "blocked" || issue.executionRunId || issue.checkoutRunId ||
+        issue.untzrExecution?.publication?.predecessorIssueId ||
+        await documentService(tx).getIssueDocumentByKey(issue.id, "untzr-source")) {
+      throw conflict("Report-only retry requires a blocked assignment before source handoff.");
+    }
+    if (issue.executionPolicy?.untzrReportOnly) return { issueId: issue.id, reportOnly: true };
+    const executionPolicy = normalizeIssueExecutionPolicy({ ...issue.executionPolicy, untzrReportOnly: true });
+    const updated = await issueService(tx).update(issue.id, {
+      companyGuard: scope.companyId,
+      actorUserId: scope.userId,
+      executionPolicy,
+      description: (issue.description ?? "") + "\n\nUse save_untzr_run_report to submit the report and finish this read-only assignment.",
+      expectedExecutionLock: { executionRunId: null, checkoutRunId: null },
+    }, tx);
+    if (!updated?.executionPolicy?.untzrReportOnly) throw conflict("Paperclip did not confirm report-only approval.");
+    return { issueId: issue.id, reportOnly: true };
+  });
 }
 
 export async function saveUntzrRunReport(db: Db, binding: RunBinding, raw: unknown) {
@@ -46,6 +81,9 @@ export async function saveUntzrRunReport(db: Db, binding: RunBinding, raw: unkno
         return { issueId: issue.id, runId: binding.runId, revisionId: receipt.id, status: issue.status };
       }
       throw conflict("An Untzr result is already saved for this assignment.");
+    }
+    if (issue.untzrExecution?.publication && await documents.getIssueDocumentByKey(issue.id, "untzr-source")) {
+      throw conflict("This assignment already has a source handoff.");
     }
     const [run] = await tx.select({ id: heartbeatRuns.id, context: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, binding.companyId),
