@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { executionWorkspaces, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { conflict, forbidden } from "../errors.js";
 import { documentService } from "./documents.js";
@@ -7,6 +9,7 @@ import { normalizeIssueExecutionPolicy } from "./issue-execution-policy.js";
 import { issueService } from "./issues.js";
 import { hasUntzrApprovedInputs, prepareUntzrRunInputs } from "./native-runtime/untzr-assignment-inputs.js";
 import { completeAssignedIssue } from "./untzr-source-handoff.js";
+import { untzrReadOnlySchema } from "./untzr-execution.js";
 import { UNTZR_RUN_REPORT_KEY } from "./untzr-run-report-key.js";
 
 export const UNTZR_RUN_REPORT = "save_untzr_run_report";
@@ -60,8 +63,6 @@ export async function approveUntzrRunReport(db: Db, scope: {
 
 export async function saveUntzrRunReport(db: Db, binding: RunBinding, raw: unknown) {
   const { summary } = reportSchema.parse(raw);
-  const body = JSON.stringify({ type: "untzr-run-report-v1", issueId: binding.issueId, runId: binding.runId,
-    agentId: binding.agentId, summary });
   const previous = await documentService(db).getIssueDocumentByKey(binding.issueId, UNTZR_RUN_REPORT_KEY);
   const verified = previous ? false : Boolean(await prepareUntzrRunInputs(db, binding));
   return db.transaction(async transaction => {
@@ -71,6 +72,10 @@ export async function saveUntzrRunReport(db: Db, binding: RunBinding, raw: unkno
     if (!issue || !allowsUntzrRunReport(issue) || issue.assigneeAgentId !== binding.agentId) {
       throw forbidden("Saving a terminal report requires an owner-approved read-only Untzr assignment.");
     }
+    const pin = untzrReadOnlySchema.safeParse(issue.untzrExecution?.readOnly);
+    if (issue.untzrExecution?.readOnly && !pin.success) throw forbidden("Invalid approved read-only revision.");
+    const body = JSON.stringify({ type: "untzr-run-report-v1", issueId: binding.issueId, runId: binding.runId,
+      agentId: binding.agentId, ...(pin.success ? pin.data : {}), summary });
     const documents = documentService(tx);
     const existing = await documents.getIssueDocumentByKey(issue.id, UNTZR_RUN_REPORT_KEY);
     if (existing) {
@@ -96,6 +101,22 @@ export async function saveUntzrRunReport(db: Db, binding: RunBinding, raw: unkno
       throw forbidden("The run no longer owns the approved assignment and checkout.");
     }
     if (!verified) throw forbidden("Untzr could not verify the approved assignment.");
+    if (pin.success) {
+      const [workspace] = await tx.select({ cwd: executionWorkspaces.cwd }).from(executionWorkspaces)
+        .where(and(eq(executionWorkspaces.id, issue.executionWorkspaceId),
+          eq(executionWorkspaces.companyId, binding.companyId)));
+      if (!workspace?.cwd) throw forbidden("The approved local checkout is unavailable.");
+      const git = (args: string[]) => promisify(execFile)("/usr/bin/git", args, {
+        cwd: workspace.cwd!, timeout: 5000, maxBuffer: 128 * 1024,
+        env: { PATH: "/usr/bin:/bin", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_OPTIONAL_LOCKS: "0" },
+      });
+      const head = await git(["rev-parse", "HEAD"]);
+      const tracked = await git(["status", "--porcelain", "--untracked-files=no"]);
+      if (head.stdout.trim() !== pin.data.commit || tracked.stdout) {
+        throw conflict("A read-only report requires the exact approved commit and a clean tracked checkout.");
+      }
+    }
     const saved = await documents.upsertIssueDocument({
       issueId: issue.id, key: UNTZR_RUN_REPORT_KEY, title: "Untzr run report", format: "markdown",
       body, baseRevisionId: null, createdByAgentId: binding.agentId, createdByRunId: binding.runId,

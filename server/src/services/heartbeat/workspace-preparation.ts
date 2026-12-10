@@ -250,10 +250,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const { configSnapshot, secretManifest } = input.config;
   const untzrBinding = issueId ? await readUntzrIssueExecution(db, agent.companyId, issueId) : null;
   const publication = untzrBinding?.execution.publication;
+  const readOnlyCommit = untzrBinding?.execution.readOnly?.commit;
   const expectedCheckout = publication ? {
     baseRef: `refs/remotes/origin/${publication.taskBranch}`,
     sha: publication.startingCommit,
-  } : undefined;
+  } : readOnlyCommit ? { baseRef: readOnlyCommit, sha: readOnlyCommit } : undefined;
   const mergedConfig = expectedCheckout ? {
     ...input.config.mergedConfig,
     workspaceStrategy: {
@@ -1161,8 +1162,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }),
     },
   ));
-  if (publication && (remoteAuthority || pluginPrepared || executionWorkspace.strategy !== "git_worktree" ||
-      executionWorkspace.baseRefSha !== publication.startingCommit)) {
+  if (expectedCheckout && (remoteAuthority || pluginPrepared || executionWorkspace.strategy !== "git_worktree" ||
+      executionWorkspace.baseRefSha !== expectedCheckout.sha)) {
     throw new WorkspaceValidationFailure("The managed Git checkout does not match the approved Untzr starting commit.",
       { reason: "untzr_starting_commit_mismatch" });
   }

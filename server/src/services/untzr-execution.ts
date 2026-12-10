@@ -30,6 +30,11 @@ export const untzrPublicationSchema = z.object({
   startingCommit: z.string().regex(/^[a-f0-9]{40}$/),
 }).strict();
 
+export const untzrReadOnlySchema = z.object({
+  purpose: z.enum(["report_only", "review_only"]),
+  commit: untzrPublicationSchema.shape.startingCommit,
+}).strict();
+
 export const untzrExecutionSchema = scopeSchema.omit({ agentIds: true }).extend({
   stageAgents: z.record(uuid, z.object({ adapter: z.enum(["paperclip_runner", "codex_local"]),
     harness: z.enum(["codex_local", "claude_local"]) }).strict()),
@@ -38,6 +43,7 @@ export const untzrExecutionSchema = scopeSchema.omit({ agentIds: true }).extend(
   connectionId: uuid,
   grantId: uuid,
   authorizationGeneration: uuid.optional(),
+  readOnly: untzrReadOnlySchema.optional(),
   publication: untzrPublicationSchema.extend({
     predecessorIssueId: uuid.optional(),
     implementerAgentId: uuid.optional(),
