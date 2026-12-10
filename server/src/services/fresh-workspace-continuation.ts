@@ -128,7 +128,7 @@ export function recoveryGenerationSettled(evidence: Record<string, unknown> | nu
  * Pass one `gitProbes` map when checking several holds for the same run. */
 export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   companyId: string; issueId: string; agentId: string; successorRunId: string; cause: string | null;
-  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "resultJson" | "status" | "finishedAt" | "controllerLeaseExpiresAt">;
+  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "resultJson" | "status" | "finishedAt" | "controllerLeaseExpiresAt" | "contextSnapshot">;
   evidence: Record<string, unknown> | null; gitProbes?: Map<string, Promise<boolean>>;
   verifyProviderWorkspace?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
   sourceRetryIntentId?: unknown;
@@ -149,22 +149,33 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   if (leases.some(lease => !lease.releasedAt || lease.cleanupStatus === "failed" || !lease.executionWorkspaceId))
     return keepFresh("source_lease_not_released");
   const sourceWorkspaceIds = new Set(leases.map(lease => lease.executionWorkspaceId));
-  const [bound] = await db.select({ workspace: executionWorkspaces }).from(issues).innerJoin(executionWorkspaces, and(
+  const [bound] = await db.select({ workspace: executionWorkspaces, selection: issues.workspaceSelection,
+    preference: issues.executionWorkspacePreference, projectId: issues.projectId,
+    projectWorkspaceId: issues.projectWorkspaceId }).from(issues).innerJoin(executionWorkspaces, and(
     eq(executionWorkspaces.companyId, issues.companyId), eq(executionWorkspaces.id, issues.executionWorkspaceId),
   )).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId),
     eq(issues.assigneeAgentId, input.agentId))).limit(1);
   const workspace = bound?.workspace;
-  if (!workspace || workspace.sourceIssueId !== input.issueId || workspace.mode === "shared_workspace" ||
-      !reusableWorkspaceStatuses.includes(workspace.status)) return keepFresh("workspace_not_task_owned");
+  // A stage can deliberately run in a sibling implementation's workspace.
+  // Its recorded selection and the stopped run must name the same binding.
+  const selectedForStage = workspace && bound.preference === "reuse_existing" &&
+    bound.selection?.kind === "existing" && bound.selection.workspaceId === workspace.id &&
+    workspace.projectId === bound.projectId && workspace.projectWorkspaceId === bound.projectWorkspaceId &&
+    input.source.contextSnapshot?.executionWorkspaceId === workspace.id;
+  if (!workspace || !workspace.sourceIssueId || (!selectedForStage && workspace.sourceIssueId !== input.issueId) ||
+      workspace.mode === "shared_workspace" || !reusableWorkspaceStatuses.includes(workspace.status))
+    return keepFresh("workspace_not_task_owned");
   const verifyProvider = workspace.providerType === "plugin" ? input.verifyProviderWorkspace : undefined;
   const fresh = workspace.metadata?.workspaceProviderFresh as { attemptId?: unknown } | undefined;
   const reservedBySource = verifyProvider && !leases.length &&
     (workspace.metadata?.workspaceProviderReservationRunId === input.source.id ||
       (typeof input.sourceRetryIntentId === "string" && fresh?.attemptId === input.sourceRetryIntentId));
-  if (!reservedBySource && (sourceWorkspaceIds.size !== 1 || !sourceWorkspaceIds.has(workspace.id)))
+  const stoppedLocalStage = selectedForStage && !leases.length &&
+    ["local_fs", "git_worktree"].includes(workspace.providerType);
+  if (!reservedBySource && !stoppedLocalStage && (sourceWorkspaceIds.size !== 1 || !sourceWorkspaceIds.has(workspace.id)))
     return keepFresh("binding_not_source_workspace");
   if (!verifyProvider && (leases.some(lease => lease.provider !== "local") ||
-      !isTaskOwnedLocalWorkspace(workspace, input.issueId) || !workspace.cwd))
+      !isTaskOwnedLocalWorkspace(workspace, workspace.sourceIssueId) || !workspace.cwd))
     return keepFresh("workspace_not_task_owned_local");
   const writer = await workspaceHasOtherWriter(db, { companyId: input.companyId, workspaceId: workspace.id,
     successorRunId: input.successorRunId, stoppedSource: input.source });

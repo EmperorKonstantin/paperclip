@@ -333,6 +333,11 @@ run events, issue-lock release, plan-resume reporting, and worktree cutoffs. It
 re-exports the existing retry helpers and workspace-busy error class. Keep retry
 policy changes separate from this extraction.
 
+When a task explicitly selects an existing execution workspace, Retry can
+reuse that binding after the prior run has settled and the workspace is
+verified. If the selected workspace cannot be reused, preparation reports the
+unavailable workspace and leaves the binding in place.
+
 Restart recovery and lease cleanup are in `server/src/services/heartbeat/recovery.ts`.
 It owns hot-restart snapshots and adoption, native restart recovery, shutdown
 draining, orphaned-run reaping, and active/pending-cleanup lease sweeps.

@@ -230,6 +230,59 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await db.select().from(executionWorkspaces)).toHaveLength(0);
   });
 
+  it("retains the explicitly selected shared worktree after a stage is stopped", async () => {
+    const { input, source, issue } = await fixture();
+    const [implementation] = await db.insert(issues).values({
+      companyId: issue.companyId, title: "Implementation", projectId: issue.projectId,
+      projectWorkspaceId: issue.projectWorkspaceId,
+    }).returning();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: issue.companyId, sourceIssueId: implementation.id, projectId: issue.projectId,
+      projectWorkspaceId: issue.projectWorkspaceId, name: "Implementation workspace", cwd: source,
+      providerType: "git_worktree", strategyType: "git_worktree", mode: "isolated_workspace", status: "active",
+    }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace.id, executionWorkspacePreference: "reuse_existing",
+      workspaceSelection: { kind: "existing", workspaceId: workspace.id } }).where(eq(issues.id, issue.id));
+    const [stopped] = await db.insert(heartbeatRuns).values({
+      companyId: issue.companyId, agentId: input.agent.id, issueId: issue.id, status: "cancelled",
+      finishedAt: new Date(), contextSnapshot: { issueId: issue.id, executionWorkspaceId: workspace.id },
+    }).returning();
+    const retryIntentId = randomUUID();
+    input.run.contextSnapshot = { issueId: issue.id, taskRetryRequestId: retryIntentId };
+    await db.insert(agentWakeupRequests).values({
+      id: retryIntentId, companyId: issue.companyId, agentId: input.agent.id, runId: input.run.id,
+      status: "coalesced", source: "on_demand", reason: "task_retry", requestedByActorType: "user",
+      requestedByActorId: "workspace-owner", payload: { issueId: issue.id, taskRetry: {
+        schema: "paperclip.task-retry.v1", generationId: retryIntentId, sourceRunId: stopped.id,
+        actorId: "workspace-owner", strategy: "evaluate",
+      } },
+    });
+    expect(await readFreshWorkspaceReadiness(db, input.run)).toEqual({
+      mode: "reuse_issue_workspace", retryIntentId, sourceRunId: stopped.id, workspaceId: workspace.id, cwd: source,
+    });
+  });
+
+  it("rejects fresh workspace preparation when a retry has an explicit workspace pin", async () => {
+    const { input, issue, source, envOrchestrator } = await fixture();
+    const [workspace] = await db.insert(executionWorkspaces).values({
+      companyId: issue.companyId, sourceIssueId: issue.id, projectId: issue.projectId,
+      projectWorkspaceId: issue.projectWorkspaceId, name: "Pinned workspace", cwd: source,
+      providerType: "git_worktree", strategyType: "git_worktree", mode: "isolated_workspace", status: "active",
+    }).returning();
+    input.task.workspaceSelection = { kind: "existing", workspaceId: workspace.id };
+    const [bound] = await db.update(issues).set({ executionWorkspaceId: workspace.id,
+      executionWorkspacePreference: "reuse_existing", workspaceSelection: input.task.workspaceSelection })
+      .where(eq(issues.id, issue.id)).returning();
+    input.task.issueRef = bound;
+    input.task.freshWorkspace = { mode: "fresh_isolated_workspace", retryIntentId: randomUUID(),
+      sourceRunId: randomUUID(), retainedSourceIds: [] };
+    const acquire = vi.spyOn(envOrchestrator, "acquireForRun");
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("Retry cannot replace the task's selected workspace.");
+    expect(acquire).not.toHaveBeenCalled();
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+    expect(await db.select().from(executionWorkspaces)).toHaveLength(1);
+  });
+
   it("auto-enrollment preserves an existing host workspace even when persistence is ready", async () => {
     const { input, source, issue, envOrchestrator } = await fixture();
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: issue.companyId,

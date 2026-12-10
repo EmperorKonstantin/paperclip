@@ -214,6 +214,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const { run, agent, controllerLease, nativeRunnerPreparationSpans } = input;
   const providerApiPlacement = resolveProviderApiPlacement(input);
   const fresh = input.task.freshWorkspace?.mode === "fresh_isolated_workspace";
+  if (fresh && input.task.workspaceSelection?.kind === "existing") {
+    throw new WorkspaceValidationFailure("Retry cannot replace the task's selected workspace.", {
+      reason: "retry_selected_workspace_unavailable",
+      workspaceId: input.task.workspaceSelection.workspaceId,
+    });
+  }
   const timeWorkspace = createHeartbeatPreparationTiming(run.id);
   const {
     issueRef,
