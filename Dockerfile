@@ -423,6 +423,20 @@ RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 COPY --link --chown=${USER_UID}:${USER_GID} --from=deps /app/node_modules /app/node_modules
 COPY --chown=node:node --exclude=node_modules --from=build /app /app
 
+# The Untzr pilot restricts fresh proc mounts. Use the helper bundled with
+# the pinned Codex CLI so its proc-mount fallback recognizes the diagnostic.
+# Keep the system helper available to tools that call /usr/bin/bwrap directly.
+ARG PAPERCLIP_UNTZR_CODEX_BUNDLED_BWRAP=0
+RUN if [ "$PAPERCLIP_UNTZR_CODEX_BUNDLED_BWRAP" = 1 ]; then \
+      set -eu; \
+      version="$(node -p 'require("./packages/paperclip-runner/package.json").dependencies["@openai/codex"]')"; \
+      arch="$(node -p 'process.arch')"; \
+      set -- "/app/node_modules/.pnpm/@openai+codex@$version-linux-$arch/node_modules/@openai/codex/vendor/"*/codex-resources/bwrap; \
+      test "$#" -eq 1; test -x "$1"; \
+      install -o root -g root -m 0755 "$1" /usr/local/bin/bwrap; \
+      /usr/local/bin/bwrap --version; \
+    fi
+
 # Large provider binaries first, linked so the layer does not depend on the
 # per-commit /app layer above; then the small per-commit remainder of the pack.
 COPY --link --chown=0:0 --from=runner-provider-pack /provider-pack-large/ /opt/paperclip-runner/provider-pack/

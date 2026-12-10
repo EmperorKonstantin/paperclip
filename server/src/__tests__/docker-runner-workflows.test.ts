@@ -97,6 +97,7 @@ describe("the Runner image an application image build copies in docker.yml", () 
       "PAPERCLIP_BUILD_VERSION=${{ steps.build-version.outputs.version }}",
       "PAPERCLIP_BUILD_COMMIT=${{ github.sha }}",
       "PAPERCLIP_MACOS_RUNTIME_INPUTS_DIGEST=${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
+      "PAPERCLIP_UNTZR_CODEX_BUNDLED_BWRAP=${{ github.ref == 'refs/heads/untzr' && '1' || '0' }}",
     ],
     buildContexts: [],
     labels: [
