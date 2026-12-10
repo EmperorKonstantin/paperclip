@@ -111,17 +111,25 @@ async function manifest(scope: UntzrRunScope, env: NodeJS.ProcessEnv): Promise<M
   }
 }
 
-export async function prepareUntzrRunInputs(db: Db, binding: RunBinding, env = process.env): Promise<UntzrRunScope | undefined> {
+export function hasUntzrApprovedInputs(description?: string | null): boolean {
+  return description?.split(/\r?\n/).includes("Untzr approved input snapshot") ?? false;
+}
+
+export async function resolveUntzrRunScope(db: Db, binding: RunBinding): Promise<UntzrRunScope | undefined> {
   const [issue] = await db.select({ description: issues.description, projectId: issues.projectId, workspaceId: issues.projectWorkspaceId,
     agentId: issues.assigneeAgentId, runId: issues.executionRunId })
     .from(issues).where(and(eq(issues.companyId, binding.companyId), eq(issues.id, binding.issueId))).limit(1);
-  if (!issue?.description?.split(/\r?\n/).includes("Untzr approved input snapshot")) return;
+  if (!issue || !hasUntzrApprovedInputs(issue.description)) return;
   if (issue.agentId !== binding.agentId || issue.runId !== binding.runId || !issue.projectId || !issue.workspaceId) {
     throw new Error("Untzr approved inputs require the active assignment and its project workspace.");
   }
-  const scope = { companyId: binding.companyId, issueId: binding.issueId, agentId: binding.agentId, runId: binding.runId,
+  return { companyId: binding.companyId, issueId: binding.issueId, agentId: binding.agentId, runId: binding.runId,
     projectId: issue.projectId, workspaceId: issue.workspaceId };
-  await manifest(scope, env);
+}
+
+export async function prepareUntzrRunInputs(db: Db, binding: RunBinding, env = process.env): Promise<UntzrRunScope | undefined> {
+  const scope = await resolveUntzrRunScope(db, binding);
+  if (scope) await manifest(scope, env);
   return scope;
 }
 

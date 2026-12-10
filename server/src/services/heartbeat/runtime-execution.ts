@@ -63,6 +63,8 @@ import { heartbeatRuns, nativeRunFinalizations, workspaceOperations } from "@pap
 import { conflict } from "../../errors.js";
 import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
+import { isTaskOwnedLocalWorkspace } from "../fresh-workspace-continuation.js";
+import { hasUntzrApprovedInputs, prepareUntzrRunInputs } from "../native-runtime/untzr-assignment-inputs.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
 import {
   buildNativeProviderEnvironment,
@@ -816,6 +818,17 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       input.effects.onNativeDispatchStarted();
       adapterResult = await guardedDispatch.resultPromise;
     } else {
+      const hasApprovedInputs = hasUntzrApprovedInputs(issueContext?.description);
+      if (hasApprovedInputs) {
+        if (!issueId || adapter.type !== "codex_local" || !authToken || !configuredPaperclipApiBaseUrl()
+          || executionTarget?.kind === "remote" || !persistedExecutionWorkspace
+          || !isTaskOwnedLocalWorkspace(persistedExecutionWorkspace, issueId)) {
+          throw new Error("Untzr approved inputs require a managed Codex checkout and Paperclip project tools. Check the assigned runner.");
+        }
+        if (!await prepareUntzrRunInputs(db, { companyId: agent.companyId, issueId, agentId: agent.id, runId: run.id })) {
+          throw new Error("The approved Untzr input snapshot is unavailable. Review the task and retry from Untzr.");
+        }
+      }
       const interactionId = readNonEmptyString(context.interactionId);
       const legacyQuestionResponse =
         issueRef &&
@@ -838,6 +851,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       // heartbeat run snapshot.
       const adapterContext: Record<string, unknown> = {
         ...context,
+        paperclipUntzrInputsReady: hasApprovedInputs,
         ...(legacyQuestionResponse
           ? {
               [PAPERCLIP_WAKE_PAYLOAD_KEY]: {

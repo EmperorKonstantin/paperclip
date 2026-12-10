@@ -73,6 +73,7 @@ export type ManagedCodexMcpGateway = {
   bearerToken: string;
   approveUntzrHandoff?: boolean;
   approveUntzrDraftResult?: boolean;
+  approveUntzrInputs?: boolean;
 };
 
 export function mergeManagedCodexMcpGateways(
@@ -361,6 +362,10 @@ function buildManagedMcpBlock(input: {
       `http_headers = { Authorization = ${tomlString(`Bearer ${gateway.bearerToken}`)} }`,
     );
     const approvedTools: string[] = [];
+    if (gateway.approveUntzrInputs) {
+      lines.push("required = true");
+      approvedTools.push("read_untzr_assignment_inputs", "download_untzr_assignment_input");
+    }
     if (gateway.approveUntzrHandoff) {
       approvedTools.push("submit_untzr_source", "finish_untzr_implementation", "record_untzr_stage_result");
     }

@@ -840,6 +840,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         approveUntzrHandoff: Boolean(untzrProjectSetup) && projectTools,
         // Only the run-authenticated project gateway can expose a private writing result.
         approveUntzrDraftResult: projectTools,
+        approveUntzrInputs: projectTools && context.paperclipUntzrInputsReady === true,
       };
     });
     const managedMcpGateways = mergeManagedCodexMcpGateways(

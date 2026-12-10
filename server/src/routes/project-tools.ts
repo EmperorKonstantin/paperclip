@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { companies, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
+import { callLegacyUntzrTool, legacyUntzrToolDefinitions } from "../services/untzr-project-tools.js";
 import { assertCompanyAccess } from "./authz.js";
 import { forbidden } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
@@ -25,7 +26,9 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const publication = execution.success && context.issue.workMode === "standard" ? execution.data.publication : undefined;
     const stageAvailable = Boolean(publication?.predecessorIssueId && publication.implementerAgentId);
     const sourceAvailable = Boolean(publication && (!stageAvailable || publication.implementerAgentId === context.run.agentId));
+    const approvedInputs = legacyUntzrToolDefinitions(context.run, context.issue);
     const definitions = [
+      ...approvedInputs,
       ...projectToolDefinitions(context.issue.workMode, true),
       ...(canSubmitUntzrDraft(context.issue, context.run.agentId) ? [untzrDraftResultToolDefinition] : []),
       ...(sourceAvailable ? [untzrSourceToolDefinition, untzrFinishToolDefinition] : []),
@@ -47,6 +50,11 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
             : params.name === UNTZR_STAGE_TOOL
               ? await recordUntzrStageResult(db, binding, params.arguments)
               : await runUntzrLocalCheck(db, binding, params.arguments);
+        return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      }
+      if (approvedInputs.some(tool => tool.name === params.name)) {
+        res.set("Cache-Control", "private, no-store");
+        const result = await callLegacyUntzrTool(db, context.run, context.issue, params.name, params.arguments ?? {});
         return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
       }
       const apiUrl = process.env.PAPERCLIP_API_URL;
