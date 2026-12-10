@@ -1,3 +1,4 @@
+import { prepareUntzrRunInputs } from "./untzr-assignment-inputs.js";
 import { prepareUntzrProjectToolchains } from "./untzr-project-toolchains.js";
 import { readUntzrIssueExecution } from "../untzr-execution.js";
 import { rejectUnattendedInteraction } from "../unattended-issue.js";
@@ -16922,7 +16923,11 @@ async function createRunnerdBackendWithinSessionClaim(
         eq(agents.id, input.execution.binding.agentId), eq(agents.companyId, input.execution.binding.companyId),
       )).limit(1).then(rows => rows[0]) : undefined;
   input.executionContext?.signal.throwIfAborted();
+  const untzrInputs = !nativeReview && !pluginTask && !firstPartyOnly && !museRuntime && input.execution.task.workMode === "standard"
+    ? await prepareUntzrRunInputs(input.db, input.execution.binding) : undefined;
+  input.executionContext?.signal.throwIfAborted();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
+    untzrInputs,
     apiUrl: resolveLocalRuntimeApiUrl(),
     runAttachReservedBytes: nativeRunAttachReservedBytes(input.execution),
     casesEnabled: input.casesEnabled === true,
