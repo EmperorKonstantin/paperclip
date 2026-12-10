@@ -148,10 +148,11 @@ export async function assertUntzrExecution(db: Db, execution: UntzrExecution, in
 
 export async function readUntzrIssueExecution(db: Db, companyId: string, issueId: string) {
   const [issue] = await db.select({ execution: issues.untzrExecution, projectId: issues.projectId,
-    workspaceId: issues.projectWorkspaceId }).from(issues)
+    workspaceId: issues.projectWorkspaceId, executionPolicy: issues.executionPolicy }).from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
   if (!issue?.execution) return null;
-  return { ...issue, execution: untzrExecutionSchema.parse(issue.execution) };
+  return { projectId: issue.projectId, workspaceId: issue.workspaceId,
+    execution: untzrExecutionSchema.parse(issue.execution), reportOnly: issue.executionPolicy?.untzrReportOnly === true };
 }
 
 export const untzrGitHubWriteDenied = "GitHub write credentials are reserved for the trusted Untzr publisher";
