@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import type { Db } from "@paperclipai/db";
 import { expect, test, vi } from "vitest";
+import { callLegacyUntzrTool, legacyUntzrToolDefinitions } from "../untzr-project-tools.js";
 import { createArtifactInstaller } from "./artifact-transfer.js";
 import { downloadUntzrRunInput, prepareUntzrRunInputs, readUntzrRunInputs } from "./untzr-assignment-inputs.js";
 
@@ -12,6 +13,14 @@ test("the active Untzr assignment preflights and downloads exact bytes through i
   const scope = { companyId: "company", issueId: "issue", agentId: "agent", runId: "run", projectId: "project", workspaceId: "workspace" };
   const { agentId, runId, projectId, workspaceId } = scope;
   const issue = { description: "Untzr approved input snapshot", agentId, runId, projectId, workspaceId };
+  const legacyRun = { id: runId, status: "running", companyId: scope.companyId, agentId };
+  const legacyIssue = { id: scope.issueId, assigneeAgentId: agentId, executionRunId: runId, description: issue.description };
+  expect(legacyUntzrToolDefinitions(legacyRun, legacyIssue).map(tool => tool.name))
+    .toEqual(["read_untzr_assignment_inputs", "download_untzr_assignment_input"]);
+  expect(legacyUntzrToolDefinitions({ ...legacyRun, id: "other-run" }, legacyIssue)).toEqual([]);
+  expect(legacyUntzrToolDefinitions({ ...legacyRun, status: "cancelled" }, legacyIssue)).toEqual([]);
+  expect(legacyUntzrToolDefinitions(legacyRun, { ...legacyIssue, description: "Ordinary task" })).toEqual([]);
+
   const db = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [issue] }) }) }) } as unknown as Db;
   const token = "test-untzr-assignment-service-token";
   const jpeg = Buffer.from([255, 216, 255, 1, 2, 3, 255, 217]);
@@ -46,6 +55,23 @@ test("the active Untzr assignment preflights and downloads exact bytes through i
     expect(await readUntzrRunInputs(scope, {}, env)).toMatchObject({ revision: 17, brief: "Pinned brief", files: [input] });
     expect(await readUntzrRunInputs(scope, { documentIndex: 0 }, env)).toMatchObject({ nextOffset: 5000 });
     expect(await readUntzrRunInputs(scope, { documentIndex: 0, offset: 5000 }, env)).toMatchObject({ content: "😀", nextOffset: null });
+    let workspaceRoot: string | null = workspace;
+    const scopedDb = { select: () => {
+      const query = { from: () => query, innerJoin: () => query, where: () => query, limit: async () => [
+        { ...issue, workspace: { cwd: workspaceRoot, sourceIssueId: scope.issueId, mode: "isolated_workspace",
+          status: "active", providerType: "git_worktree" } },
+      ] };
+      return query;
+    } } as unknown as Db;
+    const boundTool = (name: string, args: unknown) => callLegacyUntzrTool(scopedDb, legacyRun, legacyIssue, name, args, env);
+    expect(await boundTool("read_untzr_assignment_inputs", {})).toMatchObject({ revision: 17, brief: "Pinned brief" });
+    expect(await boundTool("download_untzr_assignment_input", { fileId: input.id, destination: "legacy.jpg" }))
+      .toMatchObject({ byteSize: jpeg.length });
+    expect(await readFile(join(workspace, "legacy.jpg"))).toEqual(jpeg);
+    workspaceRoot = null;
+    await expect(boundTool("download_untzr_assignment_input", { fileId: input.id, destination: "denied.jpg" }))
+      .rejects.toThrow("isolated checkout");
+    await expect(readFile(join(workspace, "denied.jpg"))).rejects.toMatchObject({ code: "ENOENT" });
     const install = createArtifactInstaller(workspace);
     const authorize = vi.fn(async () => undefined);
     const target = { fileId: input.id, destination: "downloaded.jpg" };

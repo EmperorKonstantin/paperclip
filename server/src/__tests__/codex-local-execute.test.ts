@@ -305,7 +305,10 @@ describe("codex execute", () => {
             },
           ],
         },
-        context: hasCheckout ? { paperclipUntzrProjectSetup: "Prepared runtime core:rust@1.99.0." } : {},
+        context: hasCheckout ? {
+          paperclipUntzrProjectSetup: "Prepared runtime core:rust@1.99.0.",
+          paperclipUntzrInputsReady: true,
+        } : {},
         authToken: "run-jwt-token",
         onLog: async (stream, chunk) => {
           logs.push({ stream, chunk });
@@ -321,13 +324,16 @@ describe("codex execute", () => {
       expect(configText).toContain('url = "http://paperclip.local:3100/api/tool-gateway/gateways/gateway-1/mcp"');
       expect(configText).toContain('Authorization = "Bearer pcgw_secret-managed-token"');
       const approvedTools = hasCheckout
-        ? ["submit_untzr_source", "finish_untzr_implementation", "record_untzr_stage_result", "submit_untzr_draft_result"]
+        ? ["read_untzr_assignment_inputs", "download_untzr_assignment_input",
+          "submit_untzr_source", "finish_untzr_implementation", "record_untzr_stage_result", "submit_untzr_draft_result"]
         : ["submit_untzr_draft_result"];
       const approval = `tools = { ${approvedTools.map((name) => `${name} = { approval_mode = "approve" }`).join(", ")} }`;
       expect(configText.split(approval)).toHaveLength(2);
       const projectGateway = configText.indexOf('[mcp_servers."paperclip-projects"]');
       expect(projectGateway).toBeGreaterThanOrEqual(0);
-      expect(configText.slice(projectGateway).split(/\n\[/, 1)[0]).toContain(approval);
+      const projectGatewayConfig = configText.slice(projectGateway).split(/\n\[/, 1)[0];
+      expect(projectGatewayConfig).toContain(approval);
+      expect(projectGatewayConfig.includes("required = true")).toBe(hasCheckout);
       expect(configText).not.toContain("default_tools_approval_mode");
       expect(capture.argv.includes("allow_login_shell=false")).toBe(hasCheckout);
       expect(logs).toEqual(
