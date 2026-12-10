@@ -36,6 +36,7 @@ import { fastResponseHistoryBody, setIssueTitleSchema } from "@paperclipai/share
 import { authorizeInstructionCommit } from "../agent-instruction-authorization.js";
 import { executeAgentInstructionTool } from "./agent-instruction-tools.js";
 import { createReadStream } from "node:fs";
+import { DOWNLOAD_UNTZR_INPUT, READ_UNTZR_INPUTS, downloadUntzrRunInput, readUntzrRunInputs, untzrInputDefinitions, type UntzrRunScope } from "./untzr-assignment-inputs.js";
 import { publicChatTaskUrl } from "../chat-task-url.js";
 import { agentCommentaryToolInputSchema } from "@paperclipai/shared";
 import { submitAgentCommentary } from "../agent-commentary.js";
@@ -246,6 +247,7 @@ type Binding = {
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;
   workspaceRoot?: string;
+  untzrInputs?: UntzrRunScope;
   workspaceBridge?: boolean;
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
   dotRuntime?: boolean;
@@ -471,6 +473,11 @@ export class PaperclipRunnerToolAuthority {
     if (!this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
+    if (this.binding.untzrInputs && workMode === "standard") {
+      definitions.push(untzrInputDefinitions[0]!);
+      if (this.binding.workspaceRoot && (this.binding.executionTargetKind === "remote"
+        ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(untzrInputDefinitions[1]!);
+    }
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
@@ -512,6 +519,7 @@ export class PaperclipRunnerToolAuthority {
         throw error;
       }
     }
+    if (call.tool === DOWNLOAD_UNTZR_INPUT) return { result: await this.#untzrInput(call, true) };
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
     if (call.tool === "update_case" || call.tool === "create_workflow" || call.tool === "update_workflow") {
       const callApi = (receiptKey: string, request: RunnerApiCall) => this.#callApi(receiptKey, request, {
@@ -782,6 +790,7 @@ export class PaperclipRunnerToolAuthority {
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
+    if (call.tool === READ_UNTZR_INPUTS || call.tool === DOWNLOAD_UNTZR_INPUT) return this.#untzrInput(call);
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
     if (call.tool === READ_TOOL_RESULT) {
@@ -1883,6 +1892,29 @@ export class PaperclipRunnerToolAuthority {
       runId: this.binding.runId, source: "agent_jwt", onBehalfOfUserId: run.responsibleUserId,
       keyScope: nativeRunKeyScope({ ...this.binding, contextSnapshot: run.contextSnapshot }),
       ...(this.binding.museRuntime ? { authorizingUserId: this.binding.externalAuthorizingUserId } : {}) };
+  }
+
+  async #untzrInput(call: { tool: string; arguments: unknown }, verifyOnly = false) {
+    const scope = this.binding.untzrInputs;
+    if (!scope || !this.definitions().some(definition => definition.name === call.tool)) {
+      throw forbidden("Untzr input access is unavailable to this run");
+    }
+    const authorize = async () => {
+      const current = await this.#boundContext({ tool: call.tool });
+      if (current.issue.workMode !== "standard" || current.issue.projectId !== scope.projectId
+        || current.issue.projectWorkspaceId !== scope.workspaceId) throw forbidden("Untzr input assignment changed");
+      await this.binding.assertBridgeAuthority?.();
+    };
+    await authorize();
+    if (call.tool === READ_UNTZR_INPUTS) {
+      const result = await readUntzrRunInputs(scope, call.arguments);
+      await authorize();
+      return result;
+    }
+    const install = this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact
+      : this.binding.workspaceRoot && process.platform === "linux" ? createArtifactInstaller(this.binding.workspaceRoot) : undefined;
+    if (!install) throw forbidden("Untzr input files need an available execution workspace");
+    return downloadUntzrRunInput(scope, call.arguments, install, authorize, verifyOnly);
   }
 
   async #boundContext(options: { includeChatWake?: boolean; tool?: string } = {}) {
