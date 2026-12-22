@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { githubAppProjectBinding } from "../github-app-credentials.js";
+import { brokerRead } from "../untzr-broker-read.js";
 import { untzrAssignmentBroker } from "../github-checkout-broker.js";
 import { downloadArtifactSchema, type ArtifactInstaller } from "./artifact-transfer.js";
 
@@ -51,7 +52,7 @@ type RunBinding = { companyId: string; issueId: string; agentId: string; runId: 
 export type UntzrRunScope = RunBinding & { projectId: string; workspaceId: string };
 type Manifest = z.infer<typeof manifestSchema>;
 
-function broker(scope: UntzrRunScope, env: NodeJS.ProcessEnv) {
+export function broker(scope: UntzrRunScope, env: NodeJS.ProcessEnv) {
   const binding = githubAppProjectBinding(scope.companyId, scope.projectId, env);
   if (binding && (scope.workspaceId !== binding.workspaceId || !binding.agentIds.includes(scope.agentId))) {
     throw new Error("Untzr inputs and evidence require the approved project workspace and agent.");
@@ -69,18 +70,15 @@ function broker(scope: UntzrRunScope, env: NodeJS.ProcessEnv) {
 
 async function request(scope: UntzrRunScope, env: NodeJS.ProcessEnv, input?: z.infer<typeof file>) {
   const { endpoint, token } = broker(scope, env);
-  const signal = AbortSignal.timeout(15_000);
-  const response = await fetch(endpoint, {
+  const response = await brokerRead(endpoint, {
     method: "POST",
-    redirect: "error",
-    signal,
     headers: {
       authorization: "Bearer " + token,
       "content-type": "application/json",
       accept: input ? "application/octet-stream, */*" : "application/json",
     },
     body: JSON.stringify({ ...scope, ...(input ? { fileId: input.id } : {}) }),
-  }).catch(() => { throw new Error("Untzr input broker could not be reached. Check the assignment connection and retry."); });
+  }, "Untzr input broker");
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => undefined);
     throw new Error("Untzr input broker returned HTTP " + response.status + ". Check the approved assignment and files in Untzr.");

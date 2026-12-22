@@ -841,6 +841,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         // Only the run-authenticated project gateway can expose a private writing result.
         approveUntzrDraftResult: projectTools,
         approveUntzrInputs: projectTools && context.paperclipUntzrInputsReady === true,
+        approveUntzrPilot: projectTools && context.paperclipUntzrPilotReady === true,
       };
     });
     const managedMcpGateways = mergeManagedCodexMcpGateways(
@@ -1353,6 +1354,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           untzrProjectSetup,
           taskContextNote,
           renderedPrompt,
+          context.paperclipUntzrPilotReady === true
+            ? "Managed Untzr pilot transport supersedes older shell Git, checkout, push, evidence and local HTTP instructions. " +
+              "Preserve the approved scope and checks. Use untzr_pilot_assignment action checkout before editing. " +
+              "Follow its offline checkout instructions. Use action finish with expectedSha from checkout, summary, verdict " +
+              "and for implementation or fix a workspace-relative patchPath. The tool publishes the approved patch and " +
+              "records evidence and issue status. On failure preserve work and use action block with a safe summary. " +
+              "Never publish a different patch after an uncertain response or make direct GitHub or Paperclip network requests."
+            : "",
         ]);
         const promptMetrics = {
           promptChars: prompt.length,

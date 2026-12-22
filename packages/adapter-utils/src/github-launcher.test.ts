@@ -386,12 +386,15 @@ process.stdout.write(JSON.stringify({identity, token:process.env.GH_TOKEN ?? nul
     const env = { ...process.env, ...githubBrokerEnvironment({}, { url: `http://127.0.0.1:${port}`, token: "run-capability" }), PATH: `${bin}:${process.env.PATH}` };
     const git = async (...args: string[]) => {
       const before = posts;
-      const { stdout } = await exec(path.join(bin, "git"), args, { cwd: root, env }).catch(() => ({ stdout: "" }));
+      const command = exec(path.join(bin, "git"), args, { cwd: root, env });
+      command.child.stdin?.end();
+      const { stdout } = await command.catch(() => ({ stdout: "" }));
       return { stdout: stdout.trim(), posts: posts - before };
     };
     for (const args of [
       ["init", "-q", "repo"],
       ["-C", "repo", "status", "--short"],
+      ["-C", "repo", "index-pack", "--stdin"],
       ["-C", "repo", "-c", "core.quotepath=off", "--no-pager", "diff"],
       ["--git-dir=repo/.git", "rev-parse", "--git-dir"],
       ["--git-dir", "repo/.git", "--work-tree", "repo", "status"],
@@ -401,6 +404,7 @@ process.stdout.write(JSON.stringify({identity, token:process.env.GH_TOKEN ?? nul
     expect((await git("-C", "repo", "config", "user.useConfigOnly")).stdout).toBe("true");
     for (const args of [
       ["-C", "repo", "remote"],
+      ["-C", "repo", "index-pack", "--stdin", "--fix-thin"],
       ["-C", "repo", "var", "GIT_AUTHOR_IDENT"],
       ["-C", "repo", "fetch", "--dry-run"],
       ["-C", "repo", "-c", "alias.noop=!true", "noop"],

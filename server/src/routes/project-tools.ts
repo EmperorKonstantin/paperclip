@@ -2,6 +2,7 @@ import { Router } from "express";
 import { and, eq, sql } from "drizzle-orm";
 import { companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { projectToolContext } from "../services/project-tool-context.js";
+import { callPilotTool, pilotAvailable, pilotTool } from "../services/untzr-pilot-bridge.js";
 import { callProjectTool, projectToolDefinitions } from "../services/project-tools.js";
 import { callLegacyUntzrTool, legacyUntzrToolDefinitions } from "../services/untzr-project-tools.js";
 import { allowsUntzrRunReport, saveUntzrRunReport, UNTZR_RUN_REPORT, untzrRunReportDefinition } from "../services/untzr-run-report.js";
@@ -31,6 +32,7 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     const sourceAvailable = Boolean(publication && (!stageAvailable || publication.implementerAgentId === context.run.agentId));
     const approvedInputs = legacyUntzrToolDefinitions(context.run, context.issue);
     const definitions = [
+      ...(pilotAvailable(context.issue, context.run.agentId) ? [pilotTool] : []),
       ...approvedInputs,
       ...(approvedInputs.length ? [untzrRunEvidenceDefinition] : []),
       ...(allowsUntzrRunReport(context.issue) ? [untzrRunReportDefinition] : []),
@@ -44,6 +46,12 @@ export function projectToolRoutes(db: Db, storage?: StorageService) {
     if (method !== "tools/call") return res.json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } });
     try {
       if (!definitions.some(tool => tool.name === params?.name)) throw forbidden("Tool is unavailable in this mode");
+      if (params.name === pilotTool.name) {
+        res.set("Cache-Control", "private, no-store");
+        const result = await callPilotTool(db, { companyId: context.run.companyId, issueId: context.issue.id,
+          agentId: context.run.agentId, runId: context.run.id }, params.arguments);
+        return send({ content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result });
+      }
       if ([UNTZR_SOURCE_TOOL, UNTZR_FINISH_TOOL, UNTZR_STAGE_TOOL, untzrLocalCheckToolDefinition.name].includes(params.name)) {
         const binding = {
           companyId: context.run.companyId, issueId: context.issue.id, agentId: context.run.agentId, runId: context.run.id,

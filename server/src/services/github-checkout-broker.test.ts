@@ -92,6 +92,26 @@ describe("GitHub checkout credential broker", () => {
     }
   });
 
+  it("retries transient scoped checkout once and never retries a denial or a write", async () => {
+    for (const status of [503, 403]) {
+      const request = { ...scope, issueId: "issue", agentId: "agent" };
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementationOnce(async () => new Response(null, { status }))
+        .mockImplementationOnce(async () => Response.json({ ...payload, scope: request }));
+      try {
+        const result = requestGitHubInstallationCredential({ endpoint: "https://broker.example.test", serviceToken }, request);
+        if (status === 503) await expect(result).resolves.toBe(token);
+        else await expect(result).rejects.toMatchObject({ code: "denied" });
+        expect(fetch).toHaveBeenCalledTimes(status === 503 ? 2 : 1);
+      } finally { fetch.mockRestore(); }
+    }
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      await expect(requestGitHubInstallationCredential({ endpoint: "https://broker.example.test", serviceToken },
+        { ...scope, operation: "write", issueId: "issue", agentId: "agent", runId: "run" })).rejects.toMatchObject({ code: "unavailable" });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally { fetch.mockRestore(); }
+  });
+
   it("stops waiting on a stalled response body", async () => {
     await withBroker((_, res) => {
       res.write("{");

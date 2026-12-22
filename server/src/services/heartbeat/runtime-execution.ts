@@ -65,6 +65,8 @@ import { getStartupTraceContext } from "../../instrumentation.js";
 import { logger } from "../../middleware/logger.js";
 import { isTaskOwnedLocalWorkspace } from "../fresh-workspace-continuation.js";
 import { hasUntzrApprovedInputs, prepareUntzrRunInputs } from "../native-runtime/untzr-assignment-inputs.js";
+import { pilotMarker } from "../untzr-pilot-bridge.js";
+import { githubAppProjectBinding } from "../github-app-credentials.js";
 import { reserveLiveNativeFinalization } from "../native-runtime/live-native-finalization.js";
 import {
   buildNativeProviderEnvironment,
@@ -819,6 +821,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       adapterResult = await guardedDispatch.resultPromise;
     } else {
       const hasApprovedInputs = hasUntzrApprovedInputs(issueContext?.description);
+      const pilot = pilotMarker(issueContext?.description) && issueRef?.projectId &&
+        githubAppProjectBinding(agent.companyId, issueRef.projectId)?.agentIds.includes(agent.id);
+      if (pilot && (!issueId || adapter.type !== "codex_local" || !authToken || !configuredPaperclipApiBaseUrl()
+        || executionTarget?.kind === "remote" || !persistedExecutionWorkspace)) {
+        throw new Error("Untzr pilot requires an authenticated local project gateway and assigned workspace.");
+      }
       if (hasApprovedInputs) {
         if (!issueId || adapter.type !== "codex_local" || !authToken || !configuredPaperclipApiBaseUrl()
           || executionTarget?.kind === "remote" || !persistedExecutionWorkspace
@@ -852,6 +860,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const adapterContext: Record<string, unknown> = {
         ...context,
         paperclipUntzrInputsReady: hasApprovedInputs,
+        paperclipUntzrPilotReady: Boolean(pilot),
         ...(legacyQuestionResponse
           ? {
               [PAPERCLIP_WAKE_PAYLOAD_KEY]: {
