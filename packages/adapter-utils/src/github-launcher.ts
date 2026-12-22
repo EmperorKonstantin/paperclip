@@ -46,6 +46,8 @@ function isLocalCommand(args) {
     if (gitValueOptions.includes(arg)) { index += 1; continue; }
     if (gitValueOptions.some(option => arg.startsWith(option + '='))) continue;
     if (gitFlagOptions.includes(arg)) continue;
+    // Import a self-contained offline pack. No remote, external file or lazy object lookup.
+    if (arg === 'index-pack') return args.length === index + 2 && args[index + 1] === '--stdin';
     return arg === '--version' || arg === '--help' || localGitCommands.has(arg);
   }
   return false;

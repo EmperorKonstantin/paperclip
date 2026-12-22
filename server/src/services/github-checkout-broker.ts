@@ -1,3 +1,6 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { transientBrokerStatus } from "./untzr-broker-read.js";
+
 type CheckoutScope = {
   companyId: string;
   projectId: string;
@@ -104,6 +107,22 @@ function brokerEndpoint(options: BrokerOptions): URL {
 
 /** Obtain a repository-scoped token after the caller authorizes a workspace or active run. */
 export async function requestGitHubInstallationCredential(options: BrokerOptions, request: GitHubInstallationScope): Promise<string> {
+  if (request.operation !== "checkout" || !request.issueId || options.timeoutMs !== undefined) {
+    return credentialAttempt(options, request);
+  }
+  const scoped = { ...options, timeoutMs: 25_000 };
+  try {
+    return await credentialAttempt(scoped, request);
+  } catch (error) {
+    if (!(error instanceof GitHubCheckoutBrokerError) ||
+        !(error.code === "timeout" || (error.code === "unavailable" &&
+          (error.httpStatus === undefined || transientBrokerStatus(error.httpStatus))))) throw error;
+    await delay(250 + Math.floor(Math.random() * 250));
+    return credentialAttempt(scoped, request);
+  }
+}
+
+async function credentialAttempt(options: BrokerOptions, request: GitHubInstallationScope): Promise<string> {
   const endpoint = brokerEndpoint(options);
   // The active-run broker rechecks assignment authorization around issuance.
   // Leave time for those checks while keeping the Git helper's 10-second deadline.
