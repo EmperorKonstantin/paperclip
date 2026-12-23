@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { agents, executionWorkspaces, heartbeatRuns, issues, projects, projectWorkspaces, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { conflict, forbidden } from "../errors.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { currentControllerBootId } from "./controller-process-identity.js";
 import { documentService } from "./documents.js";
 import { isTaskOwnedLocalWorkspace } from "./fresh-workspace-continuation.js";
 import { githubAppProjectBinding } from "./github-app-credentials.js";
@@ -56,6 +57,21 @@ export function pilotAvailable(issue: typeof issues.$inferSelect, agentId: strin
   return binding?.workspaceId === issue.projectWorkspaceId && binding.agentIds.includes(agentId);
 }
 
+async function verifyPilotRun(db: Db, binding: Binding, workspaceId: string, lock = false) {
+  const { companyId, agentId, issueId, runId } = binding;
+  const runQuery = db.select({ issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
+    contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "legacy"),
+    eq(heartbeatRuns.controllerBootId, currentControllerBootId()),
+    gt(heartbeatRuns.controllerLeaseExpiresAt, sql`clock_timestamp()`)));
+  const [run] = await (lock ? runQuery.for("no key update") : runQuery);
+  if (!run || run.contextSnapshot?.executionWorkspaceId !== workspaceId ||
+      ![run.issueId, run.contextSnapshot.issueId].includes(issueId) ||
+      [run.issueId, run.nativeIssueId, run.contextSnapshot.issueId].some(id => id != null && id !== issueId)) {
+    throw forbidden("The pilot run or execution workspace changed.");
+  }
+}
+
 async function authorize(db: Db, binding: Binding, lock = false) {
   const { companyId, agentId, issueId, runId } = binding;
   const issueQuery = db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
@@ -63,14 +79,7 @@ async function authorize(db: Db, binding: Binding, lock = false) {
   if (!issue || !pilotAvailable(issue, agentId) || issue.executionRunId !== runId || !issue.projectId ||
       !issue.projectWorkspaceId || !issue.executionWorkspaceId) throw forbidden("No active pilot issue for this agent.");
   const projectId = issue.projectId, workspaceId = issue.projectWorkspaceId;
-  const runQuery = db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "legacy")));
-  const [run] = await (lock ? runQuery.for("no key update") : runQuery);
-  if (!run || run.contextSnapshot?.executionWorkspaceId !== issue.executionWorkspaceId ||
-      ![run.issueId, run.contextSnapshot.issueId].includes(issueId) ||
-      [run.issueId, run.nativeIssueId, run.contextSnapshot.issueId].some(id => id != null && id !== issueId)) {
-    throw forbidden("The pilot run or execution workspace changed.");
-  }
+  await verifyPilotRun(db, binding, issue.executionWorkspaceId);
   const [row] = await db.select({ workspace: executionWorkspaces, repo: projectWorkspaces, agent: agents, project: projects })
     .from(executionWorkspaces)
     .innerJoin(projectWorkspaces, and(eq(projectWorkspaces.id, workspaceId), eq(projectWorkspaces.companyId, companyId),
@@ -206,6 +215,9 @@ export async function callPilotTool(db: Db, binding: Binding, raw: unknown) {
     await logActivity(tx, { companyId: binding.companyId, actorType: "agent", actorId: binding.agentId,
       agentId: binding.agentId, runId: binding.runId, action: "issue.updated", entityType: "issue", entityId: binding.issueId,
       details }, publications);
+    // Keep the issue locked, but permit controller renewal during document,
+    // issue and activity writes. A lost binding here rolls all of them back.
+    await verifyPilotRun(tx, binding, scope.executionWorkspaceId, true);
     return { ...details, issueId: binding.issueId, runId: binding.runId };
   });
   for (const publication of publications) publishActivity(publication);
