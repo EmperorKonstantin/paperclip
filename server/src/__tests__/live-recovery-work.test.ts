@@ -561,6 +561,20 @@ describe("residual recovery production matrix", () => {
       eq(heartbeatRunEvents.eventType, "native.local_process_stopped")))).toEqual([]);
     await quiet();
   });
+  it("renews a running controller beside an evidence FK lock but skips a competing writer", async () => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      runtimeMode: "legacy", status: "running", controllerBootId: legacyControllerBootId,
+      controllerLeaseExpiresAt: new Date(Date.now() + 60_000), executionStage: "dispatching" }).returning();
+    await db.transaction(async tx => {
+      // A pending evidence FK holds this lock through the issue and activity updates.
+      await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).for("key share");
+      expect(await renewLegacyControllerLease(db, run)).toBe(true);
+      await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).for("no key update");
+      expect(await renewLegacyControllerLease(db, run)).toBe(false);
+    });
+  });
+
   it("renews without waking recovery and re-reads the moved controller deadline at the old one", async () => {
     const f = await fixture(), old = new Date(Date.now() - 6 * 60_000), expiry = new Date(Date.now() + 20_000);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,

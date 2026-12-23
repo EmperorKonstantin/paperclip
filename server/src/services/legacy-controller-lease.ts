@@ -64,7 +64,9 @@ async function renewLegacyControllerLeasesInTransaction(
     with requested(id, company_id) as (values ${requested}),
     examined as (
       select r.id from ${heartbeatRuns} r join requested q on r.id = q.id and r.company_id = q.company_id
-      for update of r skip locked
+      -- Renewal does not change keys. Evidence foreign keys can hold KEY SHARE
+      -- until commit, but a competing writer must still be skipped.
+      for no key update of r skip locked
     ),
     renewed as (
       update ${heartbeatRuns} r set controller_lease_expires_at = clock_timestamp() + interval '60 seconds',

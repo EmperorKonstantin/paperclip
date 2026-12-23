@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import type { Db } from "@paperclipai/db";
+import { issues, heartbeatRuns, type Db } from "@paperclipai/db";
 import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
 import { callPilotTool, installSnapshot, pilotMarker, requestPilot } from "./untzr-pilot-bridge.js";
@@ -42,23 +42,34 @@ test("review records authenticated evidence, and a changed run cannot mark the s
     strategyType: "git_worktree", status: "active", providerType: "git_worktree" },
     project: { visibility: "private" }, agent: { adapterType: "codex_local" },
     repo: { repoUrl: "https://github.com/org/repo", metadata: { githubRepositoryId: scope.repositoryId } } };
-  let index = 0;
+  const events: string[] = [];
+  let revoked = false;
   const db = { transaction: (fn: (tx: Db) => unknown) => fn(db), select: () => {
-    const row = [issue, run, workspace][index++ % 3];
-    const query = { from: () => query, where: () => query, innerJoin: () => query,
-      limit: async () => [row], for: async () => [row], then: (resolve: (rows: unknown[]) => void) => resolve([row]) };
+    let row: unknown;
+    const query = { from: (table: unknown) => {
+      row = table === issues ? issue : table === heartbeatRuns ? run : workspace;
+      return query;
+    }, where: () => query, innerJoin: () => query,
+      limit: async () => [row], for: async (mode: string) => {
+        events.push((row === issue ? "issue" : "run") + ":" + mode);
+        return row === run && revoked ? [] : [row];
+      }, then: (resolve: (rows: unknown[]) => void) => resolve([row]) };
     return query;
   } } as unknown as Db;
   const binding = { issueId: scope.issueId, runId: scope.runId, companyId: scope.companyId, agentId: scope.agentId };
   const documents = { getIssueDocumentByKey: vi.fn().mockResolvedValue(null),
     upsertIssueDocument: vi.fn().mockResolvedValue({ document: { latestRevisionId: "revision" } }) };
   vi.mocked(documentService).mockReturnValue(documents as unknown as ReturnType<typeof documentService>);
-  const update = vi.fn(async (_id, changes) => ({ status: changes.status }));
+  const update = vi.fn(async (_id, changes) => {
+    events.push("update");
+    return { status: changes.status };
+  });
   vi.mocked(issueService).mockReturnValue({ update } as unknown as ReturnType<typeof issueService>);
   const stage = { ...report, parent, context: { ...report.context, role: "review" } };
   const args = { action: "finish", expectedSha: base, verdict: "pass", summary: "Verified." };
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(stage));
   await expect(callPilotTool(db, binding, args)).resolves.toMatchObject({ status: "done", sha: base, revisionId: "revision" });
+  expect(events).toEqual(["issue:no key update", "update", "run:no key update"]);
   const written = documents.upsertIssueDocument.mock.calls[0][0];
   expect(written).toMatchObject({ createdByAgentId: scope.agentId, createdByRunId: scope.runId, issueId: scope.issueId });
   expect(JSON.parse(written.body)).toMatchObject({ sha: base, context: stage.context, verdict: "pass" });
@@ -71,6 +82,12 @@ test("review records authenticated evidence, and a changed run cannot mark the s
   await expect(callPilotTool(db, binding, args)).rejects.toThrow("execution workspace changed");
   expect(documents.upsertIssueDocument).toHaveBeenCalledTimes(1);
   expect(update).toHaveBeenCalledTimes(2);
+  run.contextSnapshot.executionWorkspaceId = scope.executionWorkspaceId;
+  update.mockImplementationOnce(async (_id, changes) => {
+    revoked = true;
+    return { status: changes.status };
+  });
+  await expect(callPilotTool(db, binding, args)).rejects.toThrow("execution workspace changed");
 });
 
 test("recognizes the saved pilot handoff and stage, not an ordinary input assignment", () => {
