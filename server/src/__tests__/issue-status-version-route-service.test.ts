@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import * as services from "../services/index.js";
 import { agents, companies, createDb, executionWorkspaces, heartbeatRuns, issueTreeHolds, issues, projects } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -324,7 +325,13 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   });
 
-  it("reopens the same released workflow stage with fresh instructions and a version guard", async () => {
+  it("reopens the same released workflow stage with fresh instructions and a version guard", async ({ onTestFinished }) => {
+    const original = services.heartbeatService;
+    const wakeup = vi.fn(async () => null);
+    const spy = vi.spyOn(services, "heartbeatService").mockImplementationOnce((...args) => ({
+      ...original(...args), wakeup,
+    }));
+    onTestFinished(() => { spy.mockRestore(); });
     const { app, stage, body } = await workflowStage();
     const [released] = await db.update(issues).set({ status: "done", assigneeAgentId: body.assigneeAgentId })
       .where(eq(issues.id, stage.id)).returning();
@@ -335,6 +342,10 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(response.body).toMatchObject({ id: stage.id, status: "todo", description: reactivation.description,
       assigneeAgentId: body.assigneeAgentId, executionWorkspaceId: stage.executionWorkspaceId });
     expect((await request(app).patch(path).send(reactivation)).status).toBe(409);
+    await vi.waitFor(() => expect(wakeup).toHaveBeenCalledTimes(1));
+    expect(wakeup).toHaveBeenCalledWith(body.assigneeAgentId, expect.objectContaining({
+      source: "assignment", reason: "issue_assigned", payload: expect.objectContaining({ issueId: stage.id }),
+    }));
   });
 
   it("preserves a paused stage when reactivation races with an owner hold", async () => {

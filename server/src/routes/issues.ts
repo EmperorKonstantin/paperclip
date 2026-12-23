@@ -16900,6 +16900,10 @@ export function issueRoutes(
       const assigneeChanged =
         issue.assigneeAgentId !== existing.assigneeAgentId ||
         issue.assigneeUserId !== existing.assigneeUserId;
+      // A version-checked workflow handoff assigns a new revision even when
+      // the same specialist owns it. Don't overwrite that assignment below
+      // with a status-change wake for the previous run.
+      const assignWork = assigneeChanged || expectedWorkflowStageVersion !== undefined;
       const statusChangedFromBacklog =
         existing.status === "backlog" &&
         issue.status !== "backlog" &&
@@ -17009,7 +17013,7 @@ export function issueRoutes(
         if (executionStageWakeup && deferWakeForGoal !== true) {
           addWakeup(executionStageWakeup.agentId, executionStageWakeup.wakeup);
         } else if (
-          assigneeChanged &&
+          assignWork &&
           issue.assigneeAgentId &&
           issue.status !== "backlog" &&
           // Restoring an assignee on completed work is not a reopen request.
@@ -17051,7 +17055,7 @@ export function issueRoutes(
         }
 
         if (
-          !assigneeChanged &&
+          !assignWork &&
           (statusChangedFromBacklog ||
             statusChangedFromBlockedToTodo ||
             statusChangedFromClosedToTodo ||
