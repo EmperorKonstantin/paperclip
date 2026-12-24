@@ -400,6 +400,77 @@ describe("managed AI connections", () => {
       await launch(0, { connectionId: provisioningId, grantId: provisioned.body.grantId }).expect(422);
       const rotated = await keyRequest("/api-key", 0, { apiKey: "fixture-new-key", provisioningId: randomUUID() }).expect(201);
       expect(rotated.body.authorizationGeneration).not.toBe(provisioned.body.authorizationGeneration);
+      // The shared OpenAI lane must bind both endpoints to the provisioned key.
+      const [codex] = await db.insert(agents).values({
+        companyId, name: "Scoped Codex", adapterType: "codex_local", adapterConfig: {},
+      }).returning();
+      await db.insert(projectAccessMembers).values({ companyId, projectId: project.id, subjectType: "agent", subjectId: codex.id });
+      const dynamic = process.env.PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS;
+      const broker = vi.spyOn(checkoutBroker, "requestUntzrAssignmentScope");
+      vi.stubEnv("PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS", "enabled");
+      const expanded = JSON.parse(scopes);
+      for (const scope of expanded) scope.agentIds.push(codex.id);
+      vi.stubEnv("PAPERCLIP_UNTZR_SCOPES", JSON.stringify(expanded));
+      vi.stubEnv("PAPERCLIP_GITHUB_APP_PROJECTS", JSON.stringify([{ companyId, projectId: project.id,
+        workspaceId: workspace.id, repositoryId: "83", agentIds: expanded[0].agentIds }]));
+      const call = (path: string, fields: object, user = 0) => request(app).post(path)
+        .set("Authorization", `Bearer ${integrationKey}`)
+        .send({ subject: users[user], companyId, projectId: project.id, ...fields });
+      try {
+        const key = (await call("/api-key", { provider: "openai", provisioningId: randomUUID(), apiKey: "fixture-openai" }).expect(201)).body;
+        const grant = { grantId: key.grantId, connectionId: key.connectionId };
+        const generation = key.authorizationGeneration;
+        const status = await call("/status", {}).expect(200);
+        expect(status.body.connections).toContainEqual(expect.objectContaining({ ...grant, authorizationGeneration: generation }));
+        const paid = { ...grant, provider: "openai", apiKeyGeneration: generation, deferStart: "true", agentId: codex.id };
+        wakeup.mockClear();
+        await launch(0, { ...paid, apiKeyGeneration: randomUUID() }).expect(403);
+        await launch(0, { ...paid, subscriptionGeneration: generation }).expect(400);
+        await launch(1, paid).expect(403);
+        const createDeferred = async () => {
+          const requestId = randomUUID();
+          const result = await launch(0, { ...paid, requestId }).expect(202);
+          expect(result.body.authorizationGeneration).toBe(generation);
+          return { issueId: result.body.issueId, requestId };
+        };
+        const bindings = process.env.PAPERCLIP_GITHUB_APP_PROJECTS;
+        vi.stubEnv("PAPERCLIP_UNTZR_SCOPES", "[]");
+        vi.stubEnv("PAPERCLIP_GITHUB_APP_PROJECTS", "[]");
+        const approved = { ...expanded[0], ...grant, apiKeyGeneration: generation };
+        broker.mockResolvedValueOnce({ ...approved, grantId: randomUUID() });
+        await launch(0, paid).expect(403);
+        broker.mockImplementation(async (_options, payload) => {
+          if (payload.apiKeyGeneration !== generation) throw new Error("missing generation");
+          return approved;
+        });
+        const first = await createDeferred();
+        const second = await createDeferred();
+        const cancellation = { ...first, ...grant, workspaceId: workspace.id, agentId: codex.id,
+          authorizationGeneration: generation, statusVersion: 0 };
+        await call("/cancel-deferred", cancellation, 1).expect(403);
+        await call("/cancel-deferred", { ...cancellation, statusVersion: 12 }).expect(409);
+        await call("/cancel-deferred", { ...cancellation, authorizationGeneration: randomUUID() }).expect(403);
+        broker.mockClear();
+        await call("/cancel-deferred", cancellation).expect(200);
+        expect(broker).not.toHaveBeenCalled();
+        await call("/activate", { ...first, apiKeyGeneration: generation }).expect(409);
+        await call("/activate", { ...second, apiKeyGeneration: randomUUID() }).expect(403);
+        await call("/activate", second).expect(403);
+        expect(wakeup).not.toHaveBeenCalled();
+        const activated = await call("/activate", { ...second, apiKeyGeneration: generation }).expect(200);
+        expect(activated.body.apiKeyGeneration).toBe(generation);
+        expect(wakeup).toHaveBeenCalledTimes(1);
+        await call("/cancel-deferred", { ...cancellation, ...second }).expect(409);
+        vi.stubEnv("PAPERCLIP_UNTZR_SCOPES", JSON.stringify(expanded));
+        vi.stubEnv("PAPERCLIP_GITHUB_APP_PROJECTS", bindings);
+        await call("/disconnect", { provider: "openai", connectionId: key.connectionId }).expect(200);
+        await call("/activate", { ...second, apiKeyGeneration: generation }).expect(422);
+        expect(wakeup).toHaveBeenCalledTimes(1);
+      } finally {
+        broker.mockRestore();
+        vi.stubEnv("PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS", dynamic);
+      }
+
     } finally {
       validateKey.mockRestore();
       mockedHeartbeat.mockRestore();
