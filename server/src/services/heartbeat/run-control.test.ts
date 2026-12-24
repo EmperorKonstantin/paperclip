@@ -143,6 +143,31 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
   let db: Db;
   const { fixture, liveRun } = setupRunControlDatabase("paperclip-heartbeat-run-control-module", value => { db = value; });
 
+  it("checks historical stops without loading completed run payloads and still requires cancellation proof", async () => {
+    const { company, agent } = await fixture();
+    const identity = { companyId: company.id, agentId: agent.id };
+    await db.insert(heartbeatRuns).values(Array.from({ length: 128 }, () => ({
+      ...identity, status: "succeeded", contextSnapshot: { input: "x".repeat(65536) },
+    })));
+    const select = vi.spyOn(db, "select");
+    try {
+      expect(await agentExecutionStopBlocker(db, [agent.id])).toBeNull();
+      const projection = select.mock.calls[0]?.[0];
+      expect(projection).toHaveProperty("status");
+      expect(projection).not.toHaveProperty("contextSnapshot");
+      expect(projection).not.toHaveProperty("resultJson");
+    } finally { select.mockRestore(); }
+    const [pending] = await db.insert(heartbeatRuns).values({
+      ...identity, status: "cancelled", startedAt: new Date(), runtimeMode: "legacy", executionStage: "preparing",
+    }).returning();
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("legacy_stop_unproven");
+    await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "acknowledged" } } })
+      .where(eq(heartbeatRuns.id, pending.id));
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBeNull();
+    await liveRun(company.id, agent.id);
+    expect(await agentExecutionStopBlocker(db, [agent.id])).toBe("run_not_terminal");
+  });
+
   it.each(["queued", "running", "cancelled", "succeeded"] as const)("does not supersede a retry that becomes %s between lookup and the cancellation fence", async status => {
     const { company, agent } = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({

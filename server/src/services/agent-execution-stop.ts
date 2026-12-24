@@ -14,9 +14,21 @@ export async function agentExecutionsHaveStopped(db: Db, agentIds: string[]) {
 
 export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Promise<string | null> {
   if (!agentIds.length) return null;
-  const runs = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
+  const runs = await db.select({
+    id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode,
+    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt, controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
+  }).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
   const runIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(inArray(heartbeatRuns.agentId, agentIds));
-  const leases = await db.select().from(environmentLeases).where(or(
+  const leases = await db.select({
+    id: environmentLeases.id, companyId: environmentLeases.companyId, heartbeatRunId: environmentLeases.heartbeatRunId,
+    provider: environmentLeases.provider, providerLeaseId: environmentLeases.providerLeaseId,
+    status: environmentLeases.status, releasedAt: environmentLeases.releasedAt, cleanupStatus: environmentLeases.cleanupStatus,
+    metadata: sql<Record<string, unknown>>`jsonb_build_object(
+      'releaseDeferral', ${environmentLeases.metadata}->'releaseDeferral',
+      'remoteExecutionTermination', ${environmentLeases.metadata}->'remoteExecutionTermination')`,
+  }).from(environmentLeases).where(or(
     inArray(environmentLeases.heartbeatRunId, runIds),
     inArray(sql`${environmentLeases.metadata}->>'agentId'`, agentIds),
   ));
@@ -24,7 +36,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
   if (deferred) return `environment_lease_release_deferred:${readLeaseReleaseDeferral(deferred.metadata)!.reason}`;
   if (leases.some(lease => (!lease.releasedAt && !(lease.status === "retained" && lease.cleanupStatus === "success")) || lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return "environment_lease_unreleased";
   const coordinators = await db.select().from(nativeRunFinalizations)
-    .where(inArray(nativeRunFinalizations.runId, runIds));
+    .where(and(inArray(nativeRunFinalizations.runId, runIds), sql`${nativeRunFinalizations.leaseOwner} is not null`));
   const now = new Date();
   const abandoned = coordinators.filter(row => row.leaseOwner);
   if (abandoned.some(row => !row.leaseExpiresAt || row.leaseExpiresAt > now || row.resultId ||
@@ -39,10 +51,18 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (!observed || !coordinator.controllerProcessStartedAt ||
         new Date(observed).getTime() === coordinator.controllerProcessStartedAt.getTime()) return "native_controller_alive";
   }
+  const leasesByRun = new Map<string, typeof leases>();
+  for (const lease of leases) {
+    const id = lease.heartbeatRunId;
+    if (!id) continue;
+    const entries = leasesByRun.get(id);
+    if (entries) entries.push(lease);
+    else leasesByRun.set(id, [lease]);
+  }
   for (const run of runs) {
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return "run_controller_lease_held";
-    const runLeases = leases.filter(lease => lease.heartbeatRunId === run.id);
+    const runLeases = leasesByRun.get(run.id) ?? [];
     if (runLeases.some(lease => lease.provider && lease.provider !== "local")) {
       if (run.status === "cancelled" && !runLeases.every(hasRemoteTerminationReceipt)) return "remote_stop_unconfirmed";
       continue;
@@ -57,14 +77,22 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
       }
     }
     if (processAlive || groupAlive) return "run_process_alive";
-    if (run.status !== "cancelled" || !run.startedAt) continue;
-    if (run.runtimeMode === "native" && !run.processPid && !run.processGroupId &&
-        !await hasNativeLocalProcessStop(db, run.companyId, run.id) &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "native_stop_unproven";
-    if (run.runtimeMode === "legacy" && !run.processPid && !run.processGroupId &&
-        (run.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state !== "acknowledged" &&
-        !(run.executionStage === "settled" && !await runUsedConversationAdapter(db, run)) &&
-        !await isCancelledNativeStartup(db, run, coordinators.find(row => row.runId === run.id))) return "legacy_stop_unproven";
+    if (run.status !== "cancelled" || !run.startedAt || run.processPid || run.processGroupId) continue;
+    if (run.runtimeMode === "native" && await hasNativeLocalProcessStop(db, run.companyId, run.id)) continue;
+    // Only these exceptional cancellations require the full historical proof.
+    // Recheck the identity and process guards and hold one payload at a time.
+    const [proof] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId),
+    ));
+    if (!proof || proof.runtimeMode !== run.runtimeMode || !proof.startedAt ||
+        (proof.controllerLeaseExpiresAt && proof.controllerLeaseExpiresAt > new Date())) return "run_not_terminal";
+    if (proof.runtimeMode === "legacy" &&
+        ((proof.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state === "acknowledged" ||
+        (proof.executionStage === "settled" && !await runUsedConversationAdapter(db, proof)))) continue;
+    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, proof.id));
+    if (!await isCancelledNativeStartup(db, proof, coordinator))
+      return proof.runtimeMode === "native" ? "native_stop_unproven" : "legacy_stop_unproven";
   }
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {
