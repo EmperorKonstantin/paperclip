@@ -168,6 +168,7 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   "POST /api/private/untzr/codex/cancel",
   "POST /api/private/untzr/launch",
   "POST /api/private/untzr/activate",
+  "POST /api/private/untzr/cancel-deferred",
   "POST /api/private/untzr/release",
   "POST /api/private/untzr/source",
   // OAuth discovery and protocol endpoints have their own metadata contract;
@@ -1401,7 +1402,7 @@ describe("openapi routes", () => {
     const operations = [...explicitOpenApiOperationCoverageExclusions].filter(route => route.startsWith(prefix));
     const { excludedRoutes } = loadActualRoutes();
     const { routes: specRoutes } = loadSpecRoutes();
-    expect(operations).toHaveLength(11);
+    expect(operations).toHaveLength(12);
     expect([...excludedRoutes].filter(route => route.startsWith(prefix)).sort()).toEqual(operations.sort());
     expect([...specRoutes].filter(route => route.startsWith(prefix))).toEqual([]);
   });

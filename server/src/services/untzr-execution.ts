@@ -43,6 +43,7 @@ export const untzrExecutionSchema = scopeSchema.omit({ agentIds: true }).extend(
   connectionId: uuid,
   grantId: uuid,
   authorizationGeneration: uuid.optional(),
+  apiKeyGeneration: uuid.optional(),
   readOnly: untzrReadOnlySchema.optional(),
   publication: untzrPublicationSchema.extend({
     predecessorIssueId: uuid.optional(),
@@ -58,7 +59,11 @@ export function authenticateUntzr(token: string | undefined, env = process.env) 
     timingSafeEqual(createHash("sha256").update(token).digest(), Buffer.from(expected, "hex")));
 }
 
-export async function resolveUntzrScope(db: Db, subject: string, companyId: string, projectId: string, env = process.env) {
+type KeyBinding = Pick<UntzrExecution, "apiKeyGeneration" | "connectionId" | "grantId">;
+const paidScope = scopeSchema.extend({ apiKeyGeneration: uuid, connectionId: uuid, grantId: uuid });
+
+export async function resolveUntzrScope(db: Db, subject: string, companyId: string, projectId: string,
+  env = process.env, key?: KeyBinding) {
   const raw = env.PAPERCLIP_UNTZR_SCOPES;
   const scopes = raw ? z.array(scopeSchema).parse(JSON.parse(raw)) : [];
   const matches = scopes.filter(scope => scope.subject === subject &&
@@ -69,7 +74,16 @@ export async function resolveUntzrScope(db: Db, subject: string, companyId: stri
   if (!scope && !staticallyConfigured && !binding && env.PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS === "enabled") {
     const requested = { subject, companyId, projectId };
     try {
-      const result = scopeSchema.safeParse(await requestUntzrAssignmentScope(untzrAssignmentBroker(env), requested));
+      const rawScope = await requestUntzrAssignmentScope(untzrAssignmentBroker(env),
+        key?.apiKeyGeneration ? { ...requested, apiKeyGeneration: key.apiKeyGeneration } : requested);
+      let candidate = rawScope;
+      if (key?.apiKeyGeneration) {
+        const { apiKeyGeneration, connectionId, grantId, ...verified } = paidScope.parse(rawScope);
+        if (apiKeyGeneration !== key.apiKeyGeneration || connectionId !== key.connectionId || grantId !== key.grantId)
+          throw forbidden("The assignment grant changed");
+        candidate = verified;
+      }
+      const result = scopeSchema.safeParse(candidate);
       if (result.success && result.data.subject === subject && result.data.companyId === companyId &&
           result.data.projectId === projectId) scope = result.data;
     } catch {
@@ -79,7 +93,26 @@ export async function resolveUntzrScope(db: Db, subject: string, companyId: stri
   if (!scope || matches.length > 1) {
     throw forbidden("Untzr needs a verified personal mapping for this project");
   }
-  const userId = scope.userId;
+  return checkScopeAccess(db, scope, env);
+}
+
+// A stopped dispatch has no live broker authorization. Its saved identity may only
+// be used to retire its own never-started issue, never to authorize execution.
+export async function retirementScope(db: Db, execution: UntzrExecution, env = process.env) {
+  const { subject, userId, companyId, projectId, workspaceId, repositoryId, repository, ref } = execution;
+  const configured = z.array(scopeSchema).parse(JSON.parse(env.PAPERCLIP_UNTZR_SCOPES || "[]"));
+  if (configured.some(item => item.companyId === companyId && item.projectId === projectId) ||
+      githubAppProjectBinding(companyId, projectId, env) || env.PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS !== "enabled")
+    return resolveUntzrScope(db, subject, companyId, projectId, env, execution);
+  return checkScopeAccess(db, { subject, userId, companyId, projectId, workspaceId, repositoryId, repository, ref,
+    agentIds: Object.keys(execution.stageAgents) }, env);
+}
+
+async function checkScopeAccess(db: Db, scope: z.infer<typeof scopeSchema>, env: NodeJS.ProcessEnv) {
+  const { subject, userId, companyId, projectId } = scope;
+  const scopes = z.array(scopeSchema).parse(JSON.parse(env.PAPERCLIP_UNTZR_SCOPES || "[]"));
+  const binding = githubAppProjectBinding(companyId, projectId, env);
+  const staticallyConfigured = scopes.some(other => other.companyId === companyId && other.projectId === projectId);
   if (scopes.some(other => other.companyId === companyId &&
       (other.subject === subject) !== (other.userId === userId))) {
     throw forbidden("Untzr needs a verified personal mapping for this project");
@@ -113,8 +146,8 @@ export function untzrAiBinding(execution: UntzrExecution): AiConnectionBinding {
   return { mode: "responsible_user", provider: execution.provider, method: execution.method };
 }
 
-export function supportsUntzrAssignmentAdapter(adapter: string, deferredSubscription: boolean, env = process.env) {
-  return adapter === "paperclip_runner" || (adapter === "codex_local" && deferredSubscription &&
+export function supportsUntzrAssignmentAdapter(adapter: string, deferredOpenAI: boolean, env = process.env) {
+  return adapter === "paperclip_runner" || (adapter === "codex_local" && deferredOpenAI &&
     env.PAPERCLIP_UNTZR_DYNAMIC_ASSIGNMENTS === "enabled");
 }
 
@@ -130,12 +163,14 @@ export async function assertUntzrExecution(db: Db, execution: UntzrExecution, in
       execution.workspaceId !== input.workspaceId) {
     throw forbidden("The task is outside its approved Untzr project and repository");
   }
-  const scope = await resolveUntzrScope(db, execution.subject, execution.companyId, execution.projectId, env);
+  const scope = await resolveUntzrScope(db, execution.subject, execution.companyId, execution.projectId, env, execution);
   const stage = execution.stageAgents[input.agentId];
-  if (scope.userId !== execution.userId || scope.workspaceId !== execution.workspaceId ||
+  const pinnedKey = execution.provider === "openai" && execution.method === "api_key" &&
+    execution.apiKeyGeneration === (execution.authorizationGeneration ?? execution.grantId);
+  if ((execution.apiKeyGeneration && !pinnedKey) || scope.userId !== execution.userId || scope.workspaceId !== execution.workspaceId ||
       scope.repository !== execution.repository || scope.repositoryId !== execution.repositoryId || scope.ref !== execution.ref ||
       !scope.agentIds.includes(input.agentId) || !stage || stage.adapter !== input.adapter ||
-      !supportsUntzrAssignmentAdapter(stage.adapter, execution.provider === "openai" && execution.method === "subscription", env) ||
+      !supportsUntzrAssignmentAdapter(stage.adapter, pinnedKey || (execution.provider === "openai" && execution.method === "subscription"), env) ||
       stage.harness !== agentHarnessType(input.adapter, input.config) ||
       stage.harness !== (execution.provider === "openai" ? "codex_local" : "claude_local") ||
       input.config.homeMode === "preconfigured" ||

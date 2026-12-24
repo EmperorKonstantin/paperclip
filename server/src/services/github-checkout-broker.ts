@@ -28,7 +28,7 @@ export function untzrAssignmentBroker(env = process.env): BrokerOptions {
 
 export async function requestUntzrAssignmentScope(
   options: BrokerOptions,
-  request: { subject: string; companyId: string; projectId: string },
+  request: { subject: string; companyId: string; projectId: string; apiKeyGeneration?: string },
 ): Promise<unknown> {
   // Same origin and service identity as the repository credential broker.
   const endpoint = new URL("./assignment-scope", brokerEndpoint(options));

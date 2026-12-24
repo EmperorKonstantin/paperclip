@@ -1,6 +1,6 @@
 import { createHash, createHmac } from "node:crypto";
 import { Router, type Request, type Response } from "express";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { adapterAuthSessions, agents, connectionGrants, executionWorkspaces, heartbeatRuns, issueCreateIdempotencyKeys, issues, toolConnections, type Db } from "@paperclipai/db";
 import { agentHarnessType, aiConnectionMetadataSchema, createAiConnectionSchema } from "@paperclipai/shared";
@@ -16,7 +16,7 @@ import type { StorageService } from "../storage/types.js";
 import { issueService } from "../services/issues.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
 import { supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
-import { assertUntzrExecution, authenticateUntzr, resolveUntzrScope, supportsUntzrAssignmentAdapter, untzrExecutionSchema,
+import { assertUntzrExecution, authenticateUntzr, resolveUntzrScope, retirementScope, supportsUntzrAssignmentAdapter, untzrExecutionSchema,
   untzrProviderSchema, untzrPublicationSchema, untzrReadOnlySchema, untzrSubjectSchema } from "../services/untzr-execution.js";
 
 const uuid = z.string().uuid();
@@ -33,6 +33,7 @@ const handoffRequestId = z.string().min(1).max(160);
 const launch = context.extend({
   provider: untzrProviderSchema, connectionId: uuid, grantId: uuid,
   subscriptionGeneration: uuid.optional(),
+  apiKeyGeneration: uuid.optional(),
   deferStart: z.literal("true").optional(),
   agentId: uuid, requestId: handoffRequestId,
   title: z.string().trim().min(1).max(240), description: z.string().max(100_000).optional(),
@@ -47,10 +48,16 @@ const launch = context.extend({
     (body.repositoryId === undefined) === (body.workspaceId === undefined) &&
     (!body.predecessorIssueId || Boolean(body.taskBranch)) && (!body.followUp || Boolean(body.predecessorIssueId)) &&
     (!body.readOnly || Boolean(body.repositoryId && !body.taskBranch && !body.predecessorIssueId)) &&
-    (!body.deferStart || Boolean(body.repositoryId && (body.readOnly || (body.subscriptionGeneration && body.taskBranch)))), {
+    (!body.apiKeyGeneration || (body.provider === "openai" && !body.subscriptionGeneration && !!body.deferStart)) &&
+    (!body.deferStart || Boolean(body.repositoryId && (body.readOnly || ((body.subscriptionGeneration || body.apiKeyGeneration) && body.taskBranch)))), {
   message: "Publisher launches require the approved repository, workspace, branch and starting commit. Follow-ups also require a predecessor.",
 });
+const cancelRequest = context.extend({
+  issueId: uuid, requestId: handoffRequestId, statusVersion: z.number().int().nonnegative(),
+  connectionId: uuid, grantId: uuid, authorizationGeneration: uuid, workspaceId: uuid, agentId: uuid,
+});
 const activationRequest = context.extend({
+  apiKeyGeneration: uuid.optional(),
   issueId: uuid, requestId: handoffRequestId,
   retryCorrection: z.object({
     requestId: uuid, statusVersion: z.number().int().nonnegative(), agentId: uuid, executionWorkspaceId: uuid,
@@ -97,14 +104,15 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
     const accounts = await service.list(companyId, userId);
     const personal = accounts.filter(row => row.ownership === "personal" && row.ownerUserId === userId && !row.routing &&
       (row.provider === "openai" || (row.provider === "anthropic" && row.method === "api_key")));
-    const subscriptionIds = personal.filter(row => row.method === "subscription").map(row => row.grantId);
-    const grants = subscriptionIds.length ? await db.select({ id: connectionGrants.id, tenant: connectionGrants.providerTenant })
+    const personalGrantIds = personal.map(row => row.grantId);
+    const grants = personalGrantIds.length ? await db.select({ id: connectionGrants.id, tenant: connectionGrants.providerTenant })
       .from(connectionGrants).where(and(eq(connectionGrants.companyId, companyId), eq(connectionGrants.subjectUserId, userId),
-        eq(connectionGrants.kind, "user"), inArray(connectionGrants.id, subscriptionIds))) : [];
+        eq(connectionGrants.kind, "user"), inArray(connectionGrants.id, personalGrantIds))) : [];
     const generations = new Map(grants.map(grant => [grant.id, grant.tenant?.authorizationGeneration ?? grant.id]));
     res.json({ codexSignInAvailable: codexEnabled(), connections: personal.map(row => ({
       connectionId: row.id, grantId: row.grantId, provider: row.provider, method: row.method, status: row.status,
-      ...(row.method === "subscription" ? { isDefault: row.isDefault, authorizationGeneration: generations.get(row.grantId) } : {}),
+      authorizationGeneration: generations.get(row.grantId),
+      ...(row.method === "subscription" ? { isDefault: row.isDefault } : {}),
     })) });
   });
 
@@ -195,6 +203,16 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
   function resolveScope(body: z.infer<typeof context>) {
     return resolveUntzrScope(db, body.subject, body.companyId, body.projectId);
   }
+  async function issuedScope(body: z.infer<typeof context> & { issueId: string }, retire = false) {
+    const [row] = await db.select({ execution: issues.untzrExecution }).from(issues)
+      .where(and(eq(issues.companyId, body.companyId), eq(issues.projectId, body.projectId), eq(issues.id, body.issueId)));
+    if (!row) throw notFound("Untzr handoff not found");
+    const binding = untzrExecutionSchema.safeParse(row.execution);
+    if (!binding.success || binding.data.subject !== body.subject || binding.data.companyId !== body.companyId ||
+        binding.data.projectId !== body.projectId) throw forbidden("No matching Untzr handoff");
+    return retire ? retirementScope(db, binding.data)
+      : resolveUntzrScope(db, body.subject, body.companyId, body.projectId, process.env, binding.data);
+  }
   function loginScope(body: z.infer<typeof login>, userId: string) {
     return createHash("sha256").update(JSON.stringify([
       body.subject, body.companyId, body.projectId, userId, body.connectionId ?? null,
@@ -247,7 +265,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
 
   router.post("/release", validate(releaseRequest), async (req, res) => {
     const body = releaseRequest.parse(req.body);
-    const scope = await resolveScope(body);
+    const scope = await issuedScope(body);
     // The trusted Untzr publisher attests the independently verified GitHub release.
     // A completed stage and its checkout SHA alone grant no cross-cycle authority.
     const nextCycle = { taskBranch: body.nextTaskBranch, startingCommit: body.releasedCommit, releasedIssueId: body.issueId };
@@ -279,7 +297,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
 
   router.post("/launch", validate(launch), async (req, res) => {
     const body = launch.parse(req.body);
-    const { agentIds, ...scope } = await resolveScope(body);
+    const { agentIds, ...scope } = await resolveUntzrScope(db, body.subject, body.companyId, body.projectId, process.env, body);
     const companyId = scope.companyId;
     if ((body.repositoryId && body.repositoryId !== scope.repositoryId) ||
         (body.workspaceId && body.workspaceId !== scope.workspaceId))
@@ -320,15 +338,18 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
         eq(toolConnections.connectionPurpose, "ai")));
     const metadata = aiConnectionMetadataSchema.safeParse(grant?.config.ai);
     if (!metadata.success || metadata.data.provider !== body.provider ||
+        (body.apiKeyGeneration && (metadata.data.method !== "api_key" ||
+          !provisioningMarker.safeParse(grant?.config.untzrApiKeyProvisioning).success ||
+          (grant?.providerTenant?.authorizationGeneration ?? body.grantId) !== body.apiKeyGeneration)) ||
         (body.subscriptionGeneration && (metadata.data.method !== "subscription" ||
           (grant?.providerTenant?.authorizationGeneration ?? body.grantId) !== body.subscriptionGeneration)) ||
-        (prior && (prior.authorizationGeneration !== grant?.providerTenant?.authorizationGeneration ||
+        (prior && (prior.apiKeyGeneration !== body.apiKeyGeneration || prior.authorizationGeneration !== grant?.providerTenant?.authorizationGeneration ||
           prior.method !== metadata.data.method))) {
       throw forbidden("Choose an approved personal AI connection");
     }
     const parsed = untzrExecutionSchema.safeParse({ ...scope, provider: body.provider, method: metadata.data.method,
       connectionId: body.connectionId, grantId: body.grantId, authorizationGeneration: grant?.providerTenant?.authorizationGeneration,
-      readOnly: body.readOnly,
+      apiKeyGeneration: body.apiKeyGeneration, readOnly: body.readOnly,
       publication: body.taskBranch ? {
         taskBranch: body.taskBranch, startingCommit: body.startingCommit, predecessorIssueId: body.predecessorIssueId,
         implementerAgentId: prior ? priorPublication?.implementerAgentId : body.agentId,
@@ -370,7 +391,7 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
               pinned.data.repositoryId !== scope.repositoryId || pinned.data.repository !== scope.repository ||
               pinned.data.ref !== scope.ref || pinned.data.provider !== body.provider ||
               pinned.data.connectionId !== body.connectionId || pinned.data.grantId !== body.grantId ||
-              pinned.data.method !== execution.method ||
+              pinned.data.method !== execution.method || pinned.data.apiKeyGeneration !== execution.apiKeyGeneration ||
               pinned.data.authorizationGeneration !== execution.authorizationGeneration ||
               pinned.data.readOnly?.purpose !== execution.readOnly?.purpose ||
               pinned.data.readOnly?.commit !== execution.readOnly?.commit ||
@@ -396,9 +417,51 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
       authorizationGeneration: pinned.authorizationGeneration ?? pinned.grantId });
   });
 
+  // A revoked grant must still be retireable, but never authorize a new run.
+  // Bind the old receipt and serialize cancellation against activation and first run insertion.
+  router.post("/cancel-deferred", validate(cancelRequest), async (req, res) => {
+    const body = cancelRequest.parse(req.body);
+    const scope = await issuedScope(body, true);
+    const key = handoffKey(body.subject, body.projectId, body.requestId);
+    await db.transaction(async tx => {
+      await tx.execute(sql`set local lock_timeout = '2s'`);
+      await tx.execute(sql`lock table heartbeat_runs in share mode`);
+      const [row] = await tx.select({ issue: issues }).from(issues)
+        .innerJoin(issueCreateIdempotencyKeys, and(eq(issueCreateIdempotencyKeys.issueId, issues.id),
+          eq(issueCreateIdempotencyKeys.companyId, scope.companyId), eq(issueCreateIdempotencyKeys.idempotencyKey, key)))
+        .where(and(eq(issues.id, body.issueId), eq(issues.companyId, scope.companyId),
+          eq(issues.projectId, scope.projectId), eq(issues.projectWorkspaceId, scope.workspaceId),
+          eq(issues.responsibleUserId, scope.userId))).for("update", { of: issues });
+      const issue = row?.issue;
+      const saved = untzrExecutionSchema.safeParse(issue?.untzrExecution);
+      if (!issue || !saved.success || saved.data.provider !== "openai" ||
+          saved.data.subject !== scope.subject || saved.data.userId !== scope.userId ||
+          saved.data.companyId !== scope.companyId || saved.data.projectId !== scope.projectId ||
+          saved.data.repositoryId !== scope.repositoryId || saved.data.repository !== scope.repository ||
+          saved.data.workspaceId !== scope.workspaceId || body.workspaceId !== scope.workspaceId ||
+          saved.data.ref !== scope.ref || saved.data.connectionId !== body.connectionId ||
+          saved.data.grantId !== body.grantId || (saved.data.authorizationGeneration ?? saved.data.grantId) !== body.authorizationGeneration ||
+          (saved.data.method === "api_key" && saved.data.apiKeyGeneration !== body.authorizationGeneration) ||
+          issue.assigneeAgentId !== body.agentId || !saved.data.stageAgents[body.agentId] || issue.assigneeUserId)
+        throw forbidden("The original deferred assignment does not match the approved scope");
+      if (issue.status !== "backlog" || issue.statusVersion !== body.statusVersion || issue.startedAt ||
+          issue.checkoutRunId || issue.executionRunId) throw conflict("The deferred assignment changed");
+      const [run] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, scope.companyId), or(eq(heartbeatRuns.issueId, issue.id),
+          eq(heartbeatRuns.nativeIssueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`))).limit(1);
+      if (run) throw conflict("The deferred assignment already has run history");
+      const nested = tx as unknown as Db;
+      const result = await issueService(nested).update(issue.id, { status: "cancelled", companyGuard: scope.companyId,
+        actorUserId: scope.userId, expectedExecutionLock: { executionRunId: null, checkoutRunId: null } });
+      if (result?.status !== "cancelled") throw conflict("The deferred assignment could not be cancelled");
+      await logActivity(nested, { companyId: scope.companyId, actorType: "user", actorId: scope.userId,
+        action: "untzr.deferred_cancelled", entityType: "issue", entityId: issue.id, details: { projectId: scope.projectId } });
+    });
+    res.json({ id: body.issueId, status: "cancelled" });
+  });
   router.post("/activate", validate(activationRequest), async (req, res) => {
     const body = activationRequest.parse(req.body);
-    const scope = await resolveScope(body);
+    const scope = await issuedScope(body);
     const handoffId = handoffKey(body.subject, body.projectId, body.requestId);
     const [row] = await db.select({ execution: issues.untzrExecution, status: issues.status,
       statusVersion: issues.statusVersion, agent: agents, executionWorkspaceId: issues.executionWorkspaceId,
@@ -410,11 +473,14 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
       .where(and(eq(issues.id, body.issueId), eq(issues.companyId, scope.companyId), eq(issues.projectId, scope.projectId),
         eq(issues.projectWorkspaceId, scope.workspaceId), eq(issues.responsibleUserId, scope.userId)));
     const execution = untzrExecutionSchema.safeParse(row?.execution);
-    if (!row || !execution.success || execution.data.subject !== scope.subject || (execution.data.method !== "subscription" && !execution.data.readOnly)) {
+    if (!row || !execution.success || execution.data.subject !== scope.subject ||
+        execution.data.apiKeyGeneration !== body.apiKeyGeneration ||
+        (execution.data.method !== "subscription" && !execution.data.readOnly && !body.apiKeyGeneration)) {
       throw forbidden("The issue does not match the approved Codex assignment");
     }
     await assertUntzrExecution(db, execution.data, { ...scope, agentId: row.agent.id,
       adapter: row.agent.adapterType, config: row.agent.adapterConfig });
+    if (row.status === "cancelled") throw conflict("This assignment has been retired");
     const retry = body.retryCorrection;
     if (retry) {
       const publication = execution.data.publication;
@@ -452,11 +518,11 @@ export function untzrIntegrationRoutes(db: Db, storage: StorageService, options:
       idempotencyKey: retry ? handoffKey(body.subject, body.projectId, "correction-retry:" + retry.requestId) : handoffId,
       requestedByActorType: "user", requestedByActorId: scope.userId,
     });
-    res.json({ issueId: body.issueId, ...(retry ? { executionWorkspaceId: retry.executionWorkspaceId } : {}) });
+    res.json({ issueId: body.issueId, apiKeyGeneration: body.apiKeyGeneration, ...(retry ? { executionWorkspaceId: retry.executionWorkspaceId } : {}) });
   });
   router.post("/source", validate(sourceRequest), async (req, res) => {
     const body = sourceRequest.parse(req.body);
-    const scope = await resolveScope(body);
+    const scope = await issuedScope(body);
     const [issue] = await db.select({
       id: issues.id, projectId: issues.projectId, projectWorkspaceId: issues.projectWorkspaceId,
       status: issues.status, untzrExecution: issues.untzrExecution,
