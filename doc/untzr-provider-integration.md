@@ -118,3 +118,21 @@ publishes only to its approved task ref with an expected-head guard.
 Record opaque connection references, task and run IDs, repository and ref,
 and the output branch or PR for acceptance. Keep credentials and sign-in
 codes out of that evidence.
+
+## Deferred OpenAI assignments
+
+For an opted-in shared API key, send the provisioned connection and grant IDs,
+`apiKeyGeneration` from the authorization receipt, and `deferStart: "true"` to
+`launch`. Send the same generation to `activate` and check the returned value.
+The dynamic assignment broker must confirm all three identifiers for each
+authorized stage. Keep the original billing source on retries and review.
+A failed or ambiguous activation must stop the caller from trying another source.
+
+To retire a never-started assignment, POST to `/api/private/untzr/cancel-deferred`
+with the integration bearer and the original `subject`, `companyId`, `projectId`,
+`issueId`, `requestId`, `workspaceId`, `agentId`, `connectionId`, `grantId`,
+`authorizationGeneration` and observed `statusVersion`. The server verifies
+the stored handoff and checks for run history under lock. Only an untouched
+backlog item can be retired. Confirm `id` and `status: "cancelled"` and read
+back the original issue before requesting new authorization. This operation
+cannot launch work or change the assignment's credentials.
