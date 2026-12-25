@@ -741,3 +741,19 @@ Pending `budget_evaluation_work` rows also block sleep. The budget owner removes
 only the input IDs it has consumed. The queue has no completed-history rows.
 The durable check still applies when a worker is absent or has not reconstructed
 its work; a process-local idle count does not replace this check.
+
+## Retained local workspaces
+
+The terminal sweep can keep a checkout because it contains local changes or
+unmerged commits. With inspection backoff enabled, it makes the usual short
+recheck first. The same workspace and issue revision, Git HEAD and reason
+allow a one-hour interval after successful checks. A shared local workspace
+can lack a base branch. A plain directory or a confirmed missing directory
+also has a distinct retention state. Each further match
+doubles the interval up to 24 hours. A change made outside Paperclip may take
+that long to be detected. Compaction keeps its earlier deadline.
+
+Workspace and issue notifications invalidate the corresponding cached checks.
+A restart rebuilds the cache. Remote providers, failed inspections and unknown
+pull request states keep their existing retry paths. The timer changes only the
+time of inspection. All deletion, accounting and sleep checks still apply.
