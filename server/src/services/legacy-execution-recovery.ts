@@ -1,6 +1,7 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { wakeStoppingAgentLifecycle } from "./environment-lease-release-deferral.js";
 import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
 import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { hasRequiredWorkspaceRecovery, preserveWorkspaceRestoreRecoveryMetadata, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
@@ -509,6 +510,7 @@ export async function settleCancelledLegacyPreparation(
     const now = new Date();
     const cancellation = readRunCancellation(run.resultJson);
     const operatorStop = cancellation?.source === "operator" && cancellation.initiator.type === "user";
+    if (operatorStop) await wakeStoppingAgentLifecycle(tx as unknown as Db, run.agentId);
     const [settled] = await tx.update(heartbeatRuns).set({ resultJson: { ...run.resultJson,
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: now.toISOString() },
       // The preparation owner has unwound and every execution reference agrees.

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { agents, companies, createDb, type Db } from "@paperclipai/db";
+import { agents, companies, heartbeatRuns, createDb, type Db } from "@paperclipai/db";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { createAgentLifecycle, configureAgentLifecycle, createAgentLifecycleEffects } from "../../../services/agent-lifecycle.js";
+import { agentExecutionStopBlocker } from "../../../services/agent-execution-stop.js";
+import { wakeStoppingAgentLifecycle } from "../../../services/environment-lease-release-deferral.js";
 import { startAgentLifecycle } from "../index.js";
 import { createLifecycleStore } from "../adapters/postgres.js";
 import type { LifecycleAgent } from "../application/ports.js";
@@ -34,6 +36,56 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(agents).set({ lifecycleState: "terminated", status: "terminated" }).where(eq(agents.companyId, companyId));
   });
   const current = async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
+
+  it("keeps manual pauses closed without a timer until settled legacy execution has proof", async () => {
+    const [agent] = await db.insert(agents).values({ companyId, name: "Held", adapterType: "process",
+      lifecycleState: "ready", status: "idle" }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id,
+      runtimeMode: "legacy", status: "cancelled", executionStage: "settled",
+      startedAt: new Date(1), finishedAt: new Date(2),
+      resultJson: { conversationContinuation: "continue_conversation_v1" } }).returning();
+    const check = vi.fn(async () => {
+      const pending = await agentExecutionStopBlocker(db, [agent.id]);
+      return pending ? { pending } : "complete" as const;
+    });
+    const start = () => {
+      const worker = startAgentLifecycle(db, createAgentLifecycleEffects(),
+        { requiredPluginIds: async () => [], runHost: check, runPlugin: async () => "complete" }, () => true);
+      workers.push(worker);
+      return worker;
+    };
+    const first = start();
+    await createAgentLifecycle(db).pauseAgent(agent.id);
+    await first.sweep();
+    const held = await current(agent.id);
+    expect(held).toMatchObject({ status: "paused", lifecycleState: "pausing", lifecycleHolds: ["manual"],
+      lifecycleOperation: { waitingForSignal: true, pendingReason: "legacy_settled_stop_unproven" } });
+    expect(held.lifecycleOperation?.retryAt).toBeUndefined();
+    expect(await first.hasPending()).toBe(false);
+    expect(first.nextRunAt()).toBeNull();
+    await first.sweep();
+    expect(check).toHaveBeenCalledOnce();
+    await first.stop();
+    workers.pop();
+    const second = start();
+    await second.sweep();
+    expect(check).toHaveBeenCalledTimes(2);
+    expect(await second.hasPending()).toBe(false);
+    await expect(db.transaction(async tx => {
+      await wakeStoppingAgentLifecycle(tx as unknown as Db, agent.id);
+      throw new Error("rollback");
+    })).rejects.toThrow("rollback");
+    expect(await second.hasPending()).toBe(false);
+    await db.transaction(async tx => {
+      await wakeStoppingAgentLifecycle(tx as unknown as Db, agent.id);
+      await tx.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "acknowledged" } } })
+        .where(eq(heartbeatRuns.id, run.id));
+    });
+    expect(await second.hasPending()).toBe(true);
+    await second.sweep();
+    expect(await current(agent.id)).toMatchObject({ lifecycleState: "paused", status: "paused", lifecycleHolds: ["manual"] });
+    expect(check).toHaveBeenCalledTimes(3);
+  });
 
   /** An agent whose verification a controller claimed and was running when the controller died. */
   async function verifyingHeldBy(holder: Record<string, unknown>) {

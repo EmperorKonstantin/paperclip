@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agentInstructionWorkingCopies, activityLog, agents, agentWakeupRequests, caseEvents, caseHandoffs, cases, companies, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { runningProcesses } from "../../adapters/index.js";
@@ -15,6 +15,7 @@ import { HttpError } from "../../errors.js";
 import { captureException } from "../../sentry.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { publishLiveEvent } from "../live-events.js";
+import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import { createHeartbeatRunControl } from "./run-control.js";
 import { createScheduledRetryCancellationRecovery } from "./scheduled-retry-cancellation.js";
@@ -142,6 +143,39 @@ describe("heartbeat run-control module boundary", () => {
 describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control database wiring", () => {
   let db: Db;
   const { fixture, liveRun } = setupRunControlDatabase("paperclip-heartbeat-run-control-module", value => { db = value; });
+
+  it.each(["legacy", "native"] as const)("waits for local %s stop evidence across restarts without rescheduling copies", async runtimeMode => {
+    const { company, agent } = await fixture();
+    const owner = { companyId: company.id, agentId: agent.id };
+    const [run] = await db.insert(heartbeatRuns).values({ ...owner, status: "failed", runtimeMode,
+      startedAt: new Date(0), finishedAt: new Date(1) }).returning();
+    const root = "/unavailable/" + randomUUID();
+    await db.insert(agentInstructionWorkingCopies).values({
+      ...owner, runId: run.id, responsibleUserId: "test", entryFile: "AGENTS.md",
+      baseHash: "test", localRoot: root, executionRoot: root, location: "local",
+      state: "pending_collection", errorCode: "INSTRUCTION_STOP_UNCONFIRMED", nextAttemptAt: new Date(0),
+    });
+    const copies = agentInstructionWorkingCopyService(db);
+    const before = await copies.get(company.id, run.id);
+    expect(await copies.recoverStopped()).toBe(0);
+    expect(await agentInstructionWorkingCopyService(db).recoverStopped()).toBe(0);
+    expect(await copies.get(company.id, run.id)).toEqual(before);
+    // A committed proof is immediately eligible again, including after a restart.
+    if (runtimeMode === "native") {
+      const event = { ...owner, runId: run.id, eventType: "native.local_process_stopped" };
+      await db.insert(heartbeatRunEvents).values([
+        { ...event, seq: 1 },
+        { ...event, seq: 2, eventType: "native.process_start_requested" },
+      ]);
+      expect(await copies.recoverStopped()).toBe(0);
+      await db.insert(heartbeatRunEvents).values({ ...event, seq: 3 });
+    } else {
+      await db.update(agentInstructionWorkingCopies).set({ processStoppedAt: new Date() })
+        .where(eq(agentInstructionWorkingCopies.runId, run.id));
+    }
+    expect(await agentInstructionWorkingCopyService(db).recoverStopped()).toBe(1);
+    expect(await copies.get(company.id, run.id)).toMatchObject({ attempts: 1, processStoppedAt: expect.any(Date) });
+  });
 
   it("checks historical stops without loading completed run payloads and still requires cancellation proof", async () => {
     const { company, agent } = await fixture();

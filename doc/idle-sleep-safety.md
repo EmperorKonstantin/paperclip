@@ -107,6 +107,22 @@ Independent SQL writers and additional processes need an explicit wake protocol;
 process-local notifications do not provide cross-replica delivery. Worker quiet
 alone is not evidence that the host or database actually suspended.
 
+### Local stop evidence
+
+A manual pause can remain in `pausing` when a settled legacy conversation
+lacks its cancellation receipt. If no live owner or pending cancellation can
+supply evidence on a deadline, the lifecycle worker saves a signal wait.
+Committed stop evidence, removal of the manual hold, or a bounded restart
+scan triggers another check. The agent stays paused. Other unresolved
+operations retain their retries.
+
+Local copies with `INSTRUCTION_STOP_UNCONFIRMED` retain their baseline.
+A provider join or a verified native process stop wakes the collector.
+Recovery uses only the latest server-authored process event for the same
+company and run. A later start request invalidates earlier evidence.
+Remote checks retain their own deadlines. The idle safety report still
+counts unconfirmed copies and incomplete pauses as blockers.
+
 ## Retained completion history
 
 The retained chat, tool-review, browser, decision, transfer, public-MCP and
