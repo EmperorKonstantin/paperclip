@@ -678,6 +678,14 @@ sleep blockers, external worker stop evidence, and ingress requirements remain
 unchanged. This change establishes database quiet for inactive Muse, not host
 sleep eligibility for a configured Muse connection.
 
+## Initial project skill imports
+
+An initial repository import stops scheduling itself after five consecutive
+failures. Forbidden access stops immediately. The failed binding keeps its
+error and workspace identity. An authorized retry from Skills resets the
+attempts. Worker shutdown does not consume an attempt. Existing linked
+sources keep their independent automatic refresh policy.
+
 ## Skill package maintenance
 
 The package delivery worker automatically converts legacy snapshots and versions.

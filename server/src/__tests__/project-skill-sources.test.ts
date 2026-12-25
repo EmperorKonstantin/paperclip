@@ -951,4 +951,29 @@ describe.skipIf(!support.supported)('automatic project skill sources', () => {
     const [reused] = await db.select().from(projectSkillSources).where(eq(projectSkillSources.workspaceId, repeated.id));
     expect(reused!.sourceId).toBe(original.id);
   });
+
+  it('parks repeated initial import errors across restarts until explicit retry', async () => {
+    const row = await workspace('park-initial-import');
+    const binding = (await enqueueProjectSkillSource(db, row))!;
+    const load = () => db.select().from(projectSkillSources).where(eq(projectSkillSources.id, binding.id)).then(rows => rows[0]!);
+    const fail = vi.fn(async () => { throw new Error('Repository offline'); });
+    try {
+      await db.update(projectSkillSources).set({ failureCount: 3 }).where(eq(projectSkillSources.id, binding.id));
+      const worker = () => skillSourceSyncService(db, { context: fail });
+      await worker().tick();
+      const retry = await load();
+      expect(retry).toMatchObject({ active: true, status: 'error', failureCount: 4 });
+      await worker().tick(new Date(retry.nextSyncAt.getTime() + 1));
+      const parked = await load();
+      expect(parked).toMatchObject({ active: false, status: 'error', failureCount: 5, sourceId: null, leaseToken: null, leaseExpiresAt: null });
+      expect(parked.lastError).toBeTruthy();
+      await worker().tick(new Date(parked.nextSyncAt.getTime() + 86_400_000));
+      expect(await load()).toEqual(parked);
+      await withSkillActor({ type: 'board', source: 'local_implicit', companyIds: [companyId] },
+        () => adoptProjectSkillRepository(db, companyId, row.id, context.authorize));
+      expect(await load()).toMatchObject({ active: true, status: 'pending', failureCount: 0, lastError: null });
+    } finally {
+      await detachProjectSkillSource(db, companyId, row.id);
+    }
+  });
 });

@@ -152,6 +152,10 @@ export async function skillSourceSetupContext(db: Db, setup: Setup): Promise<Ski
   };
 }
 
+// Initial imports have no usable source to refresh. After repeated failures
+// keep the error visible and let an explicit adoption reset the attempts.
+const MAX_INITIAL_IMPORT_FAILURES = 5;
+
 export function skillSourceSyncService(db: Db, options: { context?: (setup: Setup) => Promise<SkillSourceContext> } = {}) {
   const contextFor = options.context ?? (setup => skillSourceSetupContext(db, setup));
   const sources = skillSourceService(db);
@@ -244,11 +248,17 @@ export function skillSourceSyncService(db: Db, options: { context?: (setup: Setu
         return linked.length > 0;
       });
     } catch (error) {
-      const message = shutdown.signal.aborted ? binding.lastError : error instanceof Error && 'status' in error ? error.message : 'Skill import failed. Retry from Skills.';
-      await db.update(projectSkillSources).set({ status: shutdown.signal.aborted ? 'pending' : 'error', lastError: message, leaseToken: null, leaseExpiresAt: null,
-        ...(error instanceof Error && 'status' in error && error.status === 403 ? { active: false } : {}),
-        failureCount: shutdown.signal.aborted ? binding.failureCount : binding.failureCount + 1, nextSyncAt: shutdown.signal.aborted ? now : skillSourceRetryAt(error, binding.failureCount, now) })
-        .where(and(eq(projectSkillSources.id, binding.id), eq(projectSkillSources.leaseToken, token)));
+      const interrupted = shutdown.signal.aborted;
+      const message = interrupted ? claimed.lastError : error instanceof Error && 'status' in error ? error.message : 'Skill import failed. Retry from Skills.';
+      const failureCount = claimed.failureCount + (interrupted ? 0 : 1);
+      const forbidden = error instanceof Error && 'status' in error && error.status === 403;
+      const park = !interrupted && (forbidden || failureCount >= MAX_INITIAL_IMPORT_FAILURES);
+      await db.update(projectSkillSources).set({
+        status: interrupted ? 'pending' : 'error', lastError: message, leaseToken: null, leaseExpiresAt: null,
+        ...(park ? { active: false } : {}), failureCount,
+        nextSyncAt: interrupted ? now : skillSourceRetryAt(error, claimed.failureCount, now),
+      }).where(and(eq(projectSkillSources.companyId, claimed.companyId), eq(projectSkillSources.id, claimed.id),
+        eq(projectSkillSources.leaseToken, token), isNull(projectSkillSources.sourceId)));
       return false;
     }
   }
