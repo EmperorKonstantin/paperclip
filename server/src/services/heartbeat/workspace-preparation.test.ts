@@ -30,6 +30,8 @@ import { RetryWorkspaceRefused, prepareHeartbeatWorkspace, type HeartbeatWorkspa
 import { buildNativeExecutionInput } from "../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../native-runtime/runtime-context.test-fixture.js";
 import * as managedRepositoryCheckout from "../managed-repository-checkout.js";
+import * as workspaceRuntime from "../workspace-runtime.js";
+import * as gitCredentials from "../git-credentials.js";
 import * as freshWorkspaceSeed from "../fresh-workspace-seed.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { readFreshWorkspaceReadiness } from "../fresh-workspace-continuation.js";
@@ -1481,6 +1483,48 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect((await readIssue(issue.id)).executionWorkspaceId).toBeNull();
     expect(await readFile(join(source, "README.md"), "utf8")).toBe("source content\n");
   });
+
+  async function freshPinnedRetry(purpose: "report_only" | "review_only") {
+    const { input, source, issue } = await fixture(true);
+    const commit = (await execFile("git", ["-C", source, "rev-parse", "HEAD"])).stdout.trim();
+    // The branch can move after approval. Both fetches must still use the approved object.
+    await execFile("git", ["-C", source, "commit", "--allow-empty", "-m", "Later"]);
+    const url = pathToFileURL(source).href;
+    await execFile("git", ["-C", source, "remote", "add", "origin", url]);
+    await db.update(projectWorkspaces).set({ repoUrl: url }).where(eq(projectWorkspaces.id, issue.projectWorkspaceId!));
+    await db.update(issues).set({ untzrExecution: {
+      companyId: issue.companyId, projectId: issue.projectId, workspaceId: issue.projectWorkspaceId,
+      subject: "owner", userId: "owner", repositoryId: "123", repository: "example/source", ref: "main",
+      stageAgents: { [input.agent.id]: { adapter: "codex_local", harness: "codex_local" } },
+      provider: "openai", method: "subscription", connectionId: randomUUID(), grantId: randomUUID(),
+      readOnly: { purpose, commit },
+    } }).where(eq(issues.id, issue.id));
+    vi.spyOn(gitCredentials, "createGitRemoteAuthProvider").mockImplementation((_db, _companyId, context) =>
+      Object.assign(async () => ({ configArgs: [], env: {}, source: "managed_connection" as const, secretName: null }),
+        { requireScopedCheckout: context?.requireScopedCheckout, expectedCheckout: context?.expectedCheckout }));
+    input.task.freshWorkspace = { mode: "fresh_isolated_workspace", retryIntentId: randomUUID(),
+      sourceRunId: randomUUID(), retainedSourceIds: [] };
+    return { input, source, commit };
+  }
+
+  it.each(["report_only", "review_only"] as const)("uses a fresh pinned Git worktree for %s retries", async purpose => {
+    const { input, source, commit } = await freshPinnedRetry(purpose);
+    const { executionWorkspace } = await prepareHeartbeatWorkspace(db, input);
+    expect(executionWorkspace).toMatchObject({ strategy: "git_worktree", baseRefSha: commit });
+    expect((await execFile("git", ["-C", executionWorkspace.cwd, "rev-parse", "HEAD"])).stdout.trim()).toBe(commit);
+    expect(executionWorkspace.cwd).not.toBe(source);
+  }, 30_000);
+
+  it("rejects a fresh pinned retry if the realized worktree reports a different commit", async () => {
+    const { input, source } = await freshPinnedRetry("report_only");
+    const otherCommit = (await execFile("git", ["-C", source, "rev-parse", "HEAD"])).stdout.trim();
+    const realize = workspaceRuntime.realizeExecutionWorkspace;
+    vi.spyOn(workspaceRuntime, "realizeExecutionWorkspace").mockImplementationOnce(async options => ({
+      ...await realize(options), baseRefSha: otherCommit,
+    }));
+    await expect(prepareHeartbeatWorkspace(db, input)).rejects.toThrow("does not match the approved Untzr starting commit");
+    expect((await readIssue(input.run.issueId!)).executionWorkspaceId).toBeNull();
+  }, 30_000);
 
   it("a fresh retry creates independent files and Git storage instead of reopening a configured task branch", async () => {
     const { input, source, issue } = await fixture(true);
