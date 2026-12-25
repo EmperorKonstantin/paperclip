@@ -23,7 +23,7 @@ import { agentInstructionsService, agentInstructionsBundleMode } from "./agent-i
 import { agentInstructionRevisionService } from "./agent-instruction-revisions.js";
 import { resolveInstructionActor } from "./agent-instruction-authorization.js";
 import { assertInstructionPathSafe, instructionBytes, instructionPath, materializeInstructionBytes, MAX_INSTRUCTION_BYTES, readInstructionBytes, instructionGitExcludeProgram, excludeRuntimeFromRemoteGit } from "./agent-instruction-files.js";
-import { hasNativeLocalProcessStop } from "./native-local-process-stop.js";
+import { hasNativeLocalProcessStop, nativeLocalStopRecorded } from "./native-local-process-stop.js";
 import { remoteExecutionHasStopped } from "./remote-execution-termination.js";
 import type { AuthorizationActor } from "./authorization.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
@@ -109,6 +109,12 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
     return row ?? null;
   }
   async function tryPatch(row: Copy, values: Partial<typeof copies.$inferInsert>, requireDue = false, condition?: SQL) {
+    // A provider join is the only source of local legacy stop evidence. If it
+    // arrives during a deferred collection, replace the stale deadline and
+    // publish the change in the same transaction, including on a crash mid-save.
+    const stopped = !row.processStoppedAt && values.processStoppedAt && row.location === "local"
+      && row.state === "pending_collection" && row.errorCode === "INSTRUCTION_STOP_UNCONFIRMED";
+    if (stopped && values.nextAttemptAt === undefined) values = { ...values, nextAttemptAt: null };
     const next = { ...row, ...values } as Copy;
     const signalsCollection = collectionCandidate(row) || collectionCandidate(next);
     const signalsCleanup = directoryCleanupEntry(row) !== null || directoryCleanupEntry(next) !== null;
@@ -118,7 +124,7 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       sql`${copies.receipt}->>'retainedByRunId' IS NOT DISTINCT FROM ${typeof row.receipt?.retainedByRunId === "string" ? row.receipt.retainedByRunId : null}`,
       requireDue ? or(isNull(copies.nextAttemptAt), lte(copies.nextAttemptAt, new Date())) : undefined, condition,
     );
-    if (onlyDefers(row, next)) {
+    if (!stopped && onlyDefers(row, next)) {
       return db.transaction(async tx => (await tx.update(copies).set({ ...values, updatedAt: new Date() }).where(where).returning())[0]);
     }
     const write = async (tx: Db) => {
@@ -408,6 +414,17 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
         OR (${copies.state} = 'preparing' AND ${copies.receipt}->>'schema' = 'paperclip.agent-files.v1')))
       OR (${copies.state} = 'unavailable' AND ${copies.processStoppedAt} IS NULL
         AND ${copies.location} LIKE 'remote:%' AND ${copies.receipt}->>'schema' = 'paperclip.agent-files.v1'))`,
+      // A timer cannot prove a local process has stopped. Keep the
+      // copy, baseline and sleep blocker intact until the owner records proof.
+      // Native receipts notify collection in the same transaction. Rebuild
+      // from the same receipt check after restart. Remote retries are unchanged.
+      sql`NOT (${copies.location} = 'local' AND ${copies.state} = 'pending_collection'
+        AND ${copies.errorCode} IS NOT DISTINCT FROM 'INSTRUCTION_STOP_UNCONFIRMED'
+        AND ${copies.processStoppedAt} IS NULL
+        AND CASE ${heartbeatRuns.runtimeMode}
+          WHEN 'legacy' THEN TRUE
+          WHEN 'native' THEN NOT (${nativeLocalStopRecorded(copies.companyId, copies.runId)})
+          ELSE FALSE END)`,
       inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]));
   }
   type StopEvidence = "directory_unavailable" | "directory_preparing" | "local" | "remote" | null;
@@ -484,6 +501,11 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
         AND ${heartbeatRuns.status} IN ('succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'))
         AND date_trunc('milliseconds', ${copies.updatedAt}) = ${current.copy.updatedAt.toISOString()}::timestamptz`);
     const settled = claimed && evidence !== null ? await collectRecovered(claimed, evidence, retryAt) : claimed;
+    // Drop an already queued deadline as well as excluding this wait on boot.
+    if (settled && evidence === null && (current.runtimeMode === "legacy" || current.runtimeMode === "native")
+      && settled.location === "local"
+      && settled.state === "pending_collection" && settled.errorCode === "INSTRUCTION_STOP_UNCONFIRMED"
+      && !settled.processStoppedAt) return null;
     const remaining = settled === undefined || settled === null ? (await readCollection(entry))?.copy
       : collectionCandidate(settled) ? settled : null;
     if (!remaining) return null;

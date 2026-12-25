@@ -59,6 +59,7 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
     if (entries) entries.push(lease);
     else leasesByRun.set(id, [lease]);
   }
+  let historicalHold = false;
   for (const run of runs) {
     if (!["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status)) return "run_not_terminal";
     if (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > new Date()) return "run_controller_lease_held";
@@ -91,9 +92,20 @@ export async function agentExecutionStopBlocker(db: Db, agentIds: string[]): Pro
         ((proof.resultJson?.executionCancellation as Record<string, unknown> | undefined)?.state === "acknowledged" ||
         (proof.executionStage === "settled" && !await runUsedConversationAdapter(db, proof)))) continue;
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, proof.id));
-    if (!await isCancelledNativeStartup(db, proof, coordinator))
+    if (!await isCancelledNativeStartup(db, proof, coordinator)) {
+      // An already settled legacy conversation with no outstanding Stop request
+      // cannot acquire proof by waiting for a lease or a process to expire.
+      // Finish checking the other runs first. Any live obligation wins.
+      if (proof.runtimeMode === "legacy" && proof.executionStage === "settled" && proof.finishedAt
+        && !proof.controllerLeaseExpiresAt && !proof.resultJson?.executionCancellation
+        && !coordinator && !abandoned.length) {
+        historicalHold = true;
+        continue;
+      }
       return proof.runtimeMode === "native" ? "native_stop_unproven" : "legacy_stop_unproven";
+    }
   }
+  if (historicalHold) return "legacy_settled_stop_unproven";
   // Release an expired owner only after its cancelled execution has stop proof.
   for (const coordinator of abandoned) {
     const [cleared] = await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: now })

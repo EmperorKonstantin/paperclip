@@ -1,7 +1,7 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
-import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -103,18 +103,16 @@ export async function recordNativeLocalProcessStopInTransaction(tx: Db, run: Par
 }
 
 /** Only server-authored evidence counts. A later launch invalidates the receipt. */
+export function nativeLocalStopRecorded(companyId: SQLWrapper | string, runId: SQLWrapper | string) {
+  return sql<boolean>`(select event_type from heartbeat_run_events
+    where company_id = ${companyId} and run_id = ${runId} and source_event_id is null
+      and event_type in (${PROCESS_START_REQUESTED}, ${PROCESS_IDENTITY_RECORDED}, ${LOCAL_PROCESS_STOPPED})
+    order by seq desc limit 1) is not distinct from ${LOCAL_PROCESS_STOPPED}`;
+}
+
 export async function hasNativeLocalProcessStop(db: Db, companyId: string, runId: string) {
-  const [event] = await db.select({ eventType: heartbeatRunEvents.eventType })
-    .from(heartbeatRunEvents)
-    .where(and(
-      eq(heartbeatRunEvents.companyId, companyId),
-      eq(heartbeatRunEvents.runId, runId),
-      isNull(heartbeatRunEvents.sourceEventId),
-      inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, LOCAL_PROCESS_STOPPED]),
-    ))
-    .orderBy(desc(heartbeatRunEvents.seq))
-    .limit(1);
-  return event?.eventType === LOCAL_PROCESS_STOPPED;
+  const [row] = await db.execute(sql`select ${nativeLocalStopRecorded(companyId, runId)} as stopped`);
+  return row?.stopped === true;
 }
 
 /**
