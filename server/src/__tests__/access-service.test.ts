@@ -1,3 +1,4 @@
+import { connectionHealthSchedule } from "../services/tool-access/catalog/health-schedule.js";
 import { startToolHealthWorker } from "./helpers/tool-health-worker.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { randomUUID } from "node:crypto";
@@ -250,6 +251,25 @@ describeEmbeddedPostgres("access service", () => {
     await expect(
       access.setUserCompanyAccess(operator.principalId, [], { actorUserId: owner.principalId }),
     ).rejects.toThrow("Instance admins cannot be removed from company access");
+  });
+
+  it("limits on-demand health discovery to the configured shared API-key MCP connection", async () => {
+    const { company } = await createCompanyWithOwner(db);
+    const [app] = await db.insert(toolApplications).values({ companyId: company.id,
+      name: "Shared", type: "mcp_http", applicationKey: randomUUID(), status: "active" }).returning();
+    const [selected, other] = await db.insert(toolConnections).values(["One", "Two"].map(name => ({
+      name, companyId: company.id, applicationId: app!.id, uid: randomUUID(), transport: "mcp_remote" as const,
+      authKind: "api_key" as const, credentialPolicy: "shared" as const, status: "active" as const, enabled: true,
+    }))).returning();
+    const probe = async (): Promise<never> => { throw new Error("Unexpected probe"); };
+    const schedule = connectionHealthSchedule(db, probe, selected!.id);
+    expect((await schedule.load(company.id)).map(row => row.id)).toEqual([other!.id]);
+    expect(await schedule.check(selected!.id)).toBeNull();
+    expect(await connectionHealthSchedule(db, probe, "").load(company.id)).toHaveLength(2);
+    await db.update(toolConnections).set({ authKind: "oauth", credentialPolicy: "per_user" })
+      .where(eq(toolConnections.id, selected!.id));
+    expect(await schedule.load(company.id)).toHaveLength(2);
+    expect(await schedule.load(randomUUID())).toHaveLength(0);
   });
 
   it("sweeps personal grants when instance-level company access is removed", async () => {

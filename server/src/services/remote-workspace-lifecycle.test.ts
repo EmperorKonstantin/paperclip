@@ -14,6 +14,7 @@ import { environmentService } from "./environments.js";
 import { executionWorkspaceService, toExecutionWorkspace } from "./execution-workspaces.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { cleanupExecutionWorkspaceArtifacts, ensureRuntimeServicesForRun, restartDesiredRuntimeServicesOnStartup, startRuntimeServicesForWorkspaceControl } from "./workspace-runtime.js";
+import { withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { withExecutionWorkspaceLifecycleLock } from "./execution-workspace-lifecycle-lock.js";
 import { workspaceOperationService } from "./workspace-operations.js";
 import { inventoryRemoteWorkspaceMigration } from "./remote-workspace-migration.js";
@@ -188,15 +189,18 @@ describe.skipIf(!url)("remote workspace close and allocation cleanup", () => {
     const released = new Promise<void>(resolve => { release = resolve; });
     let ready!: (pid: number) => void;
     const locked = new Promise<number>(resolve => { ready = resolve; });
-    const migration = withExecutionWorkspaceLifecycleLock(db, f.workspace.id, async tx => {
-      const [row] = await tx.execute(sql`select pg_backend_pid() as pid`);
-      ready(Number(row.pid));
-      await released;
-      await db.update(executionWorkspaces).set({ providerType: state === "remote" ? "cloud_sandbox" : "local_fs",
-        metadata: state === "remote" ? { config, remoteWorkspace: f.authority } : { config,
-          remoteWorkspaceMigration: { schema: "paperclip.remote-workspace-migration.v1", state: "running" } } })
-        .where(eq(executionWorkspaces.id, f.workspace.id));
-    });
+    // The source lock and lifecycle lock use distinct database connections.
+    // Observe the first lock that actually serializes this request.
+    const migration = withWorkspaceSourceLocks(db, { companyId: f.company.id, issueIds: [f.issue.id] },
+      async sourceTx => withExecutionWorkspaceLifecycleLock(db, f.workspace.id, async () => {
+        const [row] = await sourceTx.execute(sql`select pg_backend_pid() as pid`);
+        ready(Number(row.pid));
+        await released;
+        await db.update(executionWorkspaces).set({ providerType: state === "remote" ? "cloud_sandbox" : "local_fs",
+          metadata: state === "remote" ? { config, remoteWorkspace: f.authority } : { config,
+            remoteWorkspaceMigration: { schema: "paperclip.remote-workspace-migration.v1", state: "running" } } })
+          .where(eq(executionWorkspaces.id, f.workspace.id));
+      }));
     const blocker = await locked;
     const starting = caller === "startup" ? restartDesiredRuntimeServicesOnStartup(db) : startRuntimeServicesForWorkspaceControl({
       db, actor: { id: null, companyId: f.company.id, name: "Board" }, issue: null, executionWorkspaceId: f.workspace.id,

@@ -7735,7 +7735,9 @@ async function inspectPersistedRuntimeWorkspace(input: {
 }) {
   if (!input.db || !input.executionWorkspaceId) return { isolated: false, remote: false };
   const row = await input.db
-    .select({ mode: executionWorkspaces.mode, metadata: executionWorkspaces.metadata })
+    .select({ mode: executionWorkspaces.mode, metadata: executionWorkspaces.metadata,
+      projectId: executionWorkspaces.projectId, sourceIssueId: executionWorkspaces.sourceIssueId,
+      providerType: executionWorkspaces.providerType })
     .from(executionWorkspaces)
     .where(
       and(
@@ -7745,7 +7747,21 @@ async function inspectPersistedRuntimeWorkspace(input: {
     )
     .limit(1)
     .then((rows) => rows[0] ?? null);
-  return { isolated: row?.mode === "isolated_workspace", remote: Boolean(readRemoteWorkspaceAuthority(row?.metadata)) };
+  const local = row?.providerType === "local_fs" || row?.providerType === "git_worktree";
+  return { isolated: row?.mode === "isolated_workspace", remote: Boolean(readRemoteWorkspaceAuthority(row?.metadata)),
+    migrating: Boolean(row?.metadata?.remoteWorkspaceMigration), projectId: local ? row.projectId : null,
+    issueId: local ? row.sourceIssueId : null };
+}
+
+function rejectRemoteRuntimeControl(authority: { remote: boolean; migrating?: boolean }) {
+  if (authority.remote) {
+    throw unprocessable("Workspace commands are not supported for remote workspaces yet. Run the command through an agent task.",
+      { code: "remote_workspace_runtime_commands_unsupported" });
+  }
+  if (authority.migrating) {
+    throw conflict("The workspace is being moved to remote storage. Retry after migration completes.",
+      { code: "workspace_runtime_migration_in_progress" });
+  }
 }
 
 type EnsureRuntimeServicesForRunInput = {
@@ -7778,7 +7794,7 @@ async function ensureRuntimeServicesForRunInvocation(
     companyId: input.agent.companyId,
     executionWorkspaceId: input.executionWorkspaceId,
   });
-  if (persistedWorkspace.remote) {
+  if (persistedWorkspace.remote || persistedWorkspace.migrating) {
     if (rawServices.length > 0) {
       throw new WorkspaceRuntimeValidationFailure("Remote workspace storage does not support Core workspace services.",
         { reason: "remote_workspace_runtime_services_unsupported" });
@@ -7957,20 +7973,38 @@ async function withRuntimeStartMutexes<T>(
 }
 
 async function withRuntimeServiceSourceLocks<T>(input: {
-  db?: Db; workspace: RealizedExecutionWorkspace; agent: ExecutionWorkspaceAgentRef;
+  db?: Db; executionWorkspaceId?: string | null; control?: boolean; workspace: RealizedExecutionWorkspace; agent: ExecutionWorkspaceAgentRef;
   issue: ExecutionWorkspaceIssueRef | null; adapterEnv: Record<string, string>; services: Record<string, unknown>[];
 }, action: () => Promise<T>): Promise<T> {
   if (!input.db || input.services.length === 0) return action();
+  const lookup = () => inspectPersistedRuntimeWorkspace({
+    db: input.db, companyId: input.agent.companyId, executionWorkspaceId: input.executionWorkspaceId,
+  });
+  // A remote path is not a path on this controller. Check the committed
+  // authority before resolving even the source lock keys on disk.
+  const authority = await lookup();
+  if (input.control) rejectRemoteRuntimeControl(authority);
+  else if (authority.remote || authority.migrating) {
+    throw new WorkspaceRuntimeValidationFailure("Remote workspace storage does not support Core workspace services.",
+      { reason: "remote_workspace_runtime_services_unsupported" });
+  }
   const paths = [...localWorkspaceSourcePaths({ cwd: input.workspace.cwd, providerRef: input.workspace.worktreePath }),
     input.workspace.baseCwd, ...input.services.map(service =>
     resolveRuntimeServiceReuseIdentity({ ...input, service, scopeType: "project_workspace", scopeId: input.workspace.workspaceId }).serviceCwd)];
   const projectIds: string[] = [], issueIds: string[] = [];
+  // Take lifecycle source keys in the initial ordered acquisition. Adding
+  // an issue key to a held scope uses a nonblocking try-lock.
+  if (input.control && authority.projectId) projectIds.push(authority.projectId);
+  if (input.control && authority.issueId) issueIds.push(authority.issueId);
   for (const cwd of new Set(paths)) {
     const identities = await workspaceSourceIdentities(input.agent.companyId, cwd);
     projectIds.push(...identities.projectIds);
     issueIds.push(...identities.issueIds);
   }
-  return withWorkspaceSourceLocks(input.db, { companyId: input.agent.companyId, projectIds, issueIds }, action);
+  return withWorkspaceSourceLocks(input.db, { companyId: input.agent.companyId, projectIds, issueIds }, async () => {
+    if (input.control) rejectRemoteRuntimeControl(await lookup());
+    return action();
+  });
 }
 
 export async function ensureRuntimeServicesForRun(
@@ -8445,7 +8479,7 @@ export async function startRuntimeServicesForWorkspaceControl(
   try {
     return await withRuntimeStartMutexes(
       mutexPlan.ownerKeys,
-      () => withRuntimeServiceSourceLocks({ ...input, agent: input.actor, services }, async () => {
+      () => withRuntimeServiceSourceLocks({ ...input, agent: input.actor, services, control: true }, async () => {
         if (!input.db || !input.executionWorkspaceId) return startRuntimeServicesForWorkspaceControlInvocation(input);
         // Startup and direct callers can bypass the HTTP operation recorder.
         // Keep migration fenced through provision/bind/persistence, including the
@@ -8455,14 +8489,8 @@ export async function startRuntimeServicesForWorkspaceControl(
             .from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.executionWorkspaceId!),
               eq(executionWorkspaces.companyId, input.actor.companyId)));
           if (!fresh) throw new Error("Execution workspace not found before starting runtime services");
-          if (readRemoteWorkspaceAuthority(fresh.metadata)) {
-            throw unprocessable("Workspace commands are not supported for remote workspaces yet. Run the command through an agent task.",
-              { code: "remote_workspace_runtime_commands_unsupported" });
-          }
-          if (fresh.metadata?.remoteWorkspaceMigration) {
-            throw conflict("The workspace is being moved to remote storage. Retry after migration completes.",
-              { code: "workspace_runtime_migration_in_progress" });
-          }
+          rejectRemoteRuntimeControl({ remote: Boolean(readRemoteWorkspaceAuthority(fresh.metadata)),
+            migrating: Boolean(fresh.metadata?.remoteWorkspaceMigration) });
           if (fresh.cwd !== input.workspace.cwd) {
             throw conflict("Execution workspace changed before command admission.", { code: "workspace_runtime_authority_changed" });
           }
