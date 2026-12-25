@@ -1953,7 +1953,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // sweep and starves eligible rows behind them. The cursor resets to the start
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
-  type LocalRetention = { identity: string; reason: "unmerged" | "local_data"; checks: number };
+  type LocalRetention = { identity: string; reason: "unmerged" | "local_data" | "empty_marker"; checks: number };
   const terminalInspections = new Map<string, {
     revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean; retained?: LocalRetention;
   }>();
@@ -4187,9 +4187,30 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
         const inspected = await inspection;
         const { git, statusInspectionSucceeded } = inspected;
+        const retainLocal = (identity: string, reason: LocalRetention["reason"]) => {
+          const entry = terminalInspections.get(workspace.id);
+          if (!entry) return;
+          const checks = previousRetention?.identity === identity && previousRetention.reason === reason
+            ? previousRetention.checks + 1 : 1;
+          entry.retained = { identity, reason, checks };
+          if (checks > 1) entry.nextAt = inspectionStartedAt + terminalWorkspaceRecheckDelayMs(checks - 1);
+          setTerminalWorkspaceDeadline(workspace.id, entry.nextAt, pendingCompactionAt);
+        };
         if (!statusInspectionSucceeded) {
           if (remoteWorkspace) terminalWorkspaceDeadlines.delete(workspace.id);
           if ("failure" in inspected) await backOffTerminalWorkspace(workspace, inspected.failure);
+          // A local shared directory with an empty .git marker cannot
+          // establish delivery. Retain it until repaired. No read error,
+          // symlink or failed inspection of a real repository qualifies.
+          else if (opts.terminalWorkspaceInspectionBackoffMs && workspace.providerType === "local_fs"
+            && !remoteWorkspace && !workspace.metadata?.remoteWorkspaceMigration && !reopenPending && !treeOpen
+            && !workspace.baseRef && git?.workspacePath && !git.repoRoot) {
+            const markerPath = path.join(git.workspacePath, ".git");
+            const marker = await fs.lstat(markerPath).catch(() => null);
+            if (marker?.isDirectory() && (await fs.readdir(markerPath).catch(() => null))?.length === 0) {
+              retainLocal(`${marker.dev}:${marker.ino}:${marker.ctimeMs}`, "empty_marker");
+            }
+          }
           result.skippedUndelivered += 1;
           continue;
         }
@@ -4238,16 +4259,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             else if (await fs.lstat(git.workspacePath).then(() => false,
               (error: NodeJS.ErrnoException) => error.code === "ENOENT")) identity = "missing-directory";
           }
-          const entry = terminalInspections.get(workspace.id);
-          if (entry && identity) {
-            const checks = previousRetention?.identity === identity && previousRetention.reason === keepReason
-              ? previousRetention.checks + 1 : 1;
-            entry.retained = { identity, reason: keepReason, checks };
-            if (checks > 1) {
-              entry.nextAt = inspectionStartedAt + terminalWorkspaceRecheckDelayMs(checks - 1);
-            }
-            setTerminalWorkspaceDeadline(workspace.id, entry.nextAt, pendingCompactionAt);
-          }
+          if (identity) retainLocal(identity, keepReason);
         }
         if (keepReason && holdFingerprint) {
           const headSha = git?.headSha ?? null;

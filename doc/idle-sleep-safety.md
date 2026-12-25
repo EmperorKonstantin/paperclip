@@ -757,3 +757,22 @@ Workspace and issue notifications invalidate the corresponding cached checks.
 A restart rebuilds the cache. Remote providers, failed inspections and unknown
 pull request states keep their existing retry paths. The timer changes only the
 time of inspection. All deletion, accounting and sleep checks still apply.
+
+## Manual catalog discovery and incomplete workspaces
+
+PAPERCLIP_MANUAL_MCP_HEALTH_IDS accepts a comma-separated list of connection
+UUIDs at process start. Each entry applies only to a shared API-key remote MCP
+connection. Operators must refresh those catalogs manually. Health is advisory.
+This option never supplies credentials, changes grants, or marks a connection
+healthy. Removing a UUID restores the regular schedule after restart. OAuth,
+personal grants, other transports and other connection IDs retain their checks.
+
+A shared workspace with an empty .git directory needs local repair. Repeated
+observations of the same empty marker follow the bounded retention interval
+and never authorize cleanup. Permission failures, symlinks and broken nonempty
+repositories retain their short retry.
+
+Before resolving a service path, check database authority. Include the local
+workspace source keys in the first ordered lock acquisition for direct and
+startup control. Recheck authority after waiting and inside the lifecycle lock.
+Source and lifecycle locks use different PostgreSQL backends.

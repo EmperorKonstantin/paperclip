@@ -9,7 +9,11 @@ import type { ConnectionHealth } from "./health.js";
 export type ConnectionHealthDeadline = { id: string; companyId: string; applicationId: string; dueAt: number };
 const HEALTH_FRESHNESS_MS = 15 * 60_000;
 
-export function connectionHealthSchedule(db: Db, checkHealth: ConnectionHealth["checkConnectionHealth"]) {
+export function connectionHealthSchedule(db: Db, checkHealth: ConnectionHealth["checkConnectionHealth"],
+  manualIds = process.env.PAPERCLIP_MANUAL_MCP_HEALTH_IDS ?? "") {
+  // Health discovery writes audit events even on a quiet instance. Never
+  // exempt OAuth refresh, personal grants, or another transport on a match.
+  const manual = new Set(manualIds.split(",").map(id => id.trim()).filter(Boolean));
   async function load(companyId?: string, connectionId?: string, applicationId?: string, signal?: AbortSignal): Promise<ConnectionHealthDeadline[]> {
     const deadlines: ConnectionHealthDeadline[] = [];
     let cursor: string | undefined;
@@ -20,6 +24,9 @@ export function connectionHealthSchedule(db: Db, checkHealth: ConnectionHealth["
         companyId: toolConnections.companyId,
         applicationId: toolConnections.applicationId,
         checkedAt: toolConnections.healthCheckedAt,
+        transport: toolConnections.transport,
+        authKind: toolConnections.authKind,
+        credentialPolicy: toolConnections.credentialPolicy,
         applicationKey: toolApplications.applicationKey,
         sourceTemplateKey: sql<string | null>`coalesce(${toolConnections.config}->>'sourceTemplateKey', ${toolConnections.transportConfig}->>'sourceTemplateKey')`,
       }).from(toolConnections).innerJoin(toolApplications, and(
@@ -34,7 +41,8 @@ export function connectionHealthSchedule(db: Db, checkHealth: ConnectionHealth["
         applicationId === undefined ? undefined : eq(toolConnections.applicationId, applicationId),
         cursor === undefined ? undefined : gt(toolConnections.id, cursor),
       )).orderBy(asc(toolConnections.id)).limit(100);
-      const definitions = rows.map(row => ({ row, app: connectionSetupApp(row.applicationKey, row.sourceTemplateKey) }));
+      const definitions = rows.filter(row => !(manual.has(row.id)
+        && row.transport === "mcp_remote" && row.authKind === "api_key" && row.credentialPolicy === "shared")).map(row => ({ row, app: connectionSetupApp(row.applicationKey, row.sourceTemplateKey) }));
       const settings = definitions.some(({ app }) => app?.experimentalFeatureKey)
         ? await instanceSettingsService(db).getExperimental() : null;
       deadlines.push(...definitions.filter(({ app }) => !app || !settings || isConnectorFeatureEnabled(app, settings))
