@@ -1953,7 +1953,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // sweep and starves eligible rows behind them. The cursor resets to the start
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
-  type LocalRetention = { headSha: string; reason: "unmerged" | "local_data"; checks: number };
+  type LocalRetention = { identity: string; reason: "unmerged" | "local_data"; checks: number };
   const terminalInspections = new Map<string, {
     revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean; retained?: LocalRetention;
   }>();
@@ -2227,6 +2227,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       sourceIssueTerminal,
       subtreeTerminal,
       cooldownAnchor,
+      pullRequestStateUnknown,
       workspaceDirty: Boolean(git?.hasDirtyTrackedFiles || git?.hasUntrackedFiles),
       workspaceHeadSha,
     };
@@ -4225,14 +4226,23 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         // A local checkout can change outside Paperclip. Keep the first short
         // retry and a bounded recheck even without a producer notification.
         // Notifications evict this entry, including during an in-flight scan.
-        if (keepReason && assessment.workspaceHeadSha && assessment.deliveryState !== "unknown"
+        if (keepReason && opts.terminalWorkspaceInspectionBackoffMs && git?.workspacePath
           && (workspace.providerType === "git_worktree" || workspace.providerType === "local_fs")
-          && !remoteWorkspace && !reopenPending && !treeOpen) {
+          && !remoteWorkspace && !workspace.metadata?.remoteWorkspaceMigration && !reopenPending && !treeOpen
+          && !assessment.pullRequestStateUnknown) {
+          // A shared directory can have no base ref or no repository. A failed
+          // comparison or an inaccessible path must stay on the short retry.
+          let identity = !git.baseRef || git.isMergedIntoBase !== null ? assessment.workspaceHeadSha : null;
+          if (!git.repoRoot && workspace.providerType === "local_fs" && !git.baseRef) {
+            if (!inspected.warnings.length) identity = "plain-directory";
+            else if (await fs.lstat(git.workspacePath).then(() => false,
+              (error: NodeJS.ErrnoException) => error.code === "ENOENT")) identity = "missing-directory";
+          }
           const entry = terminalInspections.get(workspace.id);
-          if (entry) {
-            const checks = previousRetention?.headSha === assessment.workspaceHeadSha && previousRetention.reason === keepReason
+          if (entry && identity) {
+            const checks = previousRetention?.identity === identity && previousRetention.reason === keepReason
               ? previousRetention.checks + 1 : 1;
-            entry.retained = { headSha: assessment.workspaceHeadSha, reason: keepReason, checks };
+            entry.retained = { identity, reason: keepReason, checks };
             if (checks > 1) {
               entry.nextAt = inspectionStartedAt + terminalWorkspaceRecheckDelayMs(checks - 1);
             }

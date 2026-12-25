@@ -676,6 +676,40 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     } finally { scan.mockRestore(); }
   });
 
+  it.each(["shared", "plain", "missing", "invalid-base", "unknown-pr", "inaccessible"] as const)(
+    "keeps local rechecks bounded and retries lookup errors for %s", async kind => {
+      const seed = await seedTerminalWorkspace({ mergedPr: kind === "unknown-pr" });
+      const plain = kind === "plain" || kind === "missing" || kind === "inaccessible";
+      const dir = plain ? path.join(os.tmpdir(), `paperclip-local-${randomUUID()}`) : seed.worktreePath;
+      if (kind === "plain") {
+        await fs.mkdir(dir);
+        tempDirs.add(dir);
+      }
+      await db.update(executionWorkspaces).set({ providerType: "local_fs", cwd: dir, providerRef: dir,
+        baseRef: kind === "invalid-base" ? "nonexistent-base" : null })
+        .where(eq(executionWorkspaces.id, seed.executionWorkspaceId));
+      let clock = Date.now();
+      const service = executionWorkspaceService(db, {
+        workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000,
+        now: () => new Date(clock),
+        resolvePullRequestDetails: async () => ({ state: "unknown", headRef: null, headSha: null }),
+      });
+      const original = fs.lstat;
+      const denied = kind === "inaccessible" ? vi.spyOn(fs, "lstat").mockImplementation(((name: string) =>
+        name === dir ? Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" }))
+          : original(name)) as typeof fs.lstat) : null;
+      try {
+        const targets = { workspaceIds: [seed.executionWorkspaceId], issueIds: [] };
+        const check = () => service.sweepTerminalWorkspaces(50, undefined, { targets });
+        expect(await check()).toMatchObject({ skippedUndelivered: 1, archived: 0 });
+        clock += 300_000;
+        expect(await check()).toMatchObject({ skippedUndelivered: 1, archived: 0 });
+        const shortRetry = kind === "invalid-base" || kind === "unknown-pr" || kind === "inaccessible";
+        expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + (shortRetry ? 300_000 : 3_600_000));
+      } finally { denied?.mockRestore(); }
+    },
+  );
+
   it("invalidates a candidate backoff after its real PR producer commits", async () => {
     const seed = await seedTerminalWorkspace();
     const service = executionWorkspaceService(db, {
