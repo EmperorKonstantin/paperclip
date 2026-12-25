@@ -1953,7 +1953,10 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   // sweep and starves eligible rows behind them. The cursor resets to the start
   // when a sweep reaches the end of the candidate set.
   let terminalSweepCursor: { updatedAt: string; id: string } | null = null;
-  const terminalInspections = new Map<string, { revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean }>();
+  type LocalRetention = { headSha: string; reason: "unmerged" | "local_data"; checks: number };
+  const terminalInspections = new Map<string, {
+    revision: string; issueIds: Set<string>; nextAt: number; parked?: boolean; retained?: LocalRetention;
+  }>();
   // A `workspace:` or `issue:` hint ends the persisted inspection holds it names
   // that were checked at or before the hint. A sweep visit clears such a hold
   // from the row, so an entry is dropped once a full rotation that started after
@@ -4099,6 +4102,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           result.skippedBackoff += 1;
           continue;
         }
+        let previousRetention: LocalRetention | undefined;
         if (opts.terminalWorkspaceInspectionBackoffMs) {
           const revision = createHash("sha256").update(JSON.stringify([
             workspace.updatedAt, workspace.metadata,
@@ -4110,10 +4114,13 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
               if (compactionPending && compactedTerminalAt.get(workspace.id) !== latestTerminalAt)
                 terminalWorkspaceDeadlines.set(workspace.id, compactionDueAt);
               else terminalWorkspaceDeadlines.delete(workspace.id);
+            } else if (previous.retained) {
+              setTerminalWorkspaceDeadline(workspace.id, previous.nextAt, pendingCompactionAt);
             }
             result.skippedBackoff += 1;
             continue;
           }
+          if (previous?.revision === revision) previousRetention = previous.retained;
           if (terminalInspections.size >= 256) terminalInspections.delete(terminalInspections.keys().next().value!);
           terminalInspections.set(workspace.id, {
             revision, issueIds: new Set(issueTree.map(issue => issue.id)),
@@ -4215,6 +4222,23 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         }
         const keepReason = assessment.workspaceDirty ? "local_data" as const
           : assessment.deliveryState !== "merged_via_pr" && assessment.deliveryState !== "merged_by_ancestry" ? "unmerged" as const : null;
+        // A local checkout can change outside Paperclip. Keep the first short
+        // retry and a bounded recheck even without a producer notification.
+        // Notifications evict this entry, including during an in-flight scan.
+        if (keepReason && assessment.workspaceHeadSha && assessment.deliveryState !== "unknown"
+          && (workspace.providerType === "git_worktree" || workspace.providerType === "local_fs")
+          && !remoteWorkspace && !reopenPending && !treeOpen) {
+          const entry = terminalInspections.get(workspace.id);
+          if (entry) {
+            const checks = previousRetention?.headSha === assessment.workspaceHeadSha && previousRetention.reason === keepReason
+              ? previousRetention.checks + 1 : 1;
+            entry.retained = { headSha: assessment.workspaceHeadSha, reason: keepReason, checks };
+            if (checks > 1) {
+              entry.nextAt = inspectionStartedAt + terminalWorkspaceRecheckDelayMs(checks - 1);
+            }
+            setTerminalWorkspaceDeadline(workspace.id, entry.nextAt, pendingCompactionAt);
+          }
+        }
         if (keepReason && holdFingerprint) {
           const headSha = git?.headSha ?? null;
           const checks = priorHold?.reason === keepReason && priorHold.fingerprint === holdFingerprint && priorHold.headSha === headSha

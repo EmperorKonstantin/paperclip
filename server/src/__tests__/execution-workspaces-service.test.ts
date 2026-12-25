@@ -636,6 +636,46 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
     } finally { scan.mockRestore(); }
   });
 
+  it("backs off repeated local retention without losing targeted wakes or restart recovery", async () => {
+    const seed = await seedTerminalWorkspace();
+    let clock = Date.now();
+    const options = { workspaceReaperCooldownDays: 0, terminalWorkspaceInspectionBackoffMs: 300_000,
+      now: () => new Date(clock) };
+    const service = executionWorkspaceService(db, options);
+    const targets = { workspaceIds: [seed.executionWorkspaceId], issueIds: [] };
+    const check = () => service.sweepTerminalWorkspaces(50, undefined, { targets });
+    const scan = vi.spyOn(workspaceGitOperationScheduler, "run");
+    try {
+      expect(await check()).toMatchObject({ skippedUndelivered: 1 });
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 300_000);
+      clock += 300_000;
+      expect(await check()).toMatchObject({ skippedUndelivered: 1 });
+      const deadline = clock + 3_600_000;
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(deadline);
+      const before = scan.mock.calls.length;
+      clock += 300_000;
+      service.terminalWorkspaceWorkSettled(new Set(["issue:unrelated"]));
+      expect(await check()).toMatchObject({ skippedBackoff: 1 });
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(deadline);
+      expect(scan).toHaveBeenCalledTimes(before);
+      clock = deadline;
+      expect(await check()).toMatchObject({ skippedUndelivered: 1 });
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 7_200_000);
+      await runGit(seed.worktreePath, ["commit", "--allow-empty", "-m", "New work"]);
+      clock += 7_200_000;
+      expect(await check()).toMatchObject({ skippedUndelivered: 1 });
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 300_000);
+      clock += 300_000;
+      expect(await check()).toMatchObject({ skippedUndelivered: 1 });
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 3_600_000);
+      service.terminalWorkspaceWorkSettled(new Set([`workspace:${seed.executionWorkspaceId}`]), { targeted: true });
+      expect(await check()).toMatchObject({ skippedUndelivered: 1 });
+      expect(await service.nextTerminalWorkspaceSweepAt()).toBe(clock + 300_000);
+      expect(await executionWorkspaceService(db, options).sweepTerminalWorkspaces())
+        .toMatchObject({ skippedUndelivered: 1, archived: 0 });
+    } finally { scan.mockRestore(); }
+  });
+
   it("invalidates a candidate backoff after its real PR producer commits", async () => {
     const seed = await seedTerminalWorkspace();
     const service = executionWorkspaceService(db, {
