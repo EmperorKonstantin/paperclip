@@ -2105,7 +2105,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         appendRunEvent: unreachable, escalatePlanApprovalResumeFailureNeedsAttention: unreachable,
         recordPlanApprovalResumeFailureRetry: unreachable, setRunStatusIfRunning: unreachable,
         setWakeupStatus: unreachable, releaseIssueExecutionAndPromote: unreachable, finalizeAgentStatus: unreachable,
-        getWorktreeExecutionCutoff: unreachable, applyRunDispatchPostCommitEffects: unreachable,
+        getWorktreeExecutionCutoff: unreachable, applyRunDispatchPostCommitEffects: unreachable, admitRetry: unreachable,
         runDispatch: { nextScheduledRetryAt: unreachable, evaluateScheduledRetryGate: unreachable,
           promoteDueScheduledRetries: unreachable, promoteScheduledRetry: unreachable },
       });

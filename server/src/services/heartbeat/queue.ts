@@ -230,7 +230,7 @@ type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
   | "startedAt" | "wakeupRequestId" | "retryOfRunId" | "scheduledRetryAt" | "scheduledRetryAttempt" | "scheduledRetryReason"
   | "contextSnapshot">;
-type QueuedDispatchRequest = { attachSetupRequest: boolean; retryRefused: boolean; continuesChain: boolean; triedRunIds: ReadonlySet<string> };
+type QueuedDispatchRequest = { onlyRunIds?: ReadonlySet<string>; attachSetupRequest: boolean; retryRefused: boolean; continuesChain: boolean; triedRunIds: ReadonlySet<string> };
 type HeartbeatRunState = ReturnType<typeof createHeartbeatRunState>;
 type RunPreparation = ReturnType<typeof createHeartbeatRunPreparation>;
 
@@ -2558,8 +2558,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
   }
 
-  function startNextQueuedRunForAgent(agentId: string, attachSetupRequest = false, retryRefused = false) {
-    return requestQueuedDispatch(agentId, { attachSetupRequest, retryRefused, continuesChain: false, triedRunIds: new Set() });
+  function startNextQueuedRunForAgent(agentId: string, attachSetupRequest = false, retryRefused = false, onlyRunId?: string) {
+    return requestQueuedDispatch(agentId, { attachSetupRequest, retryRefused, continuesChain: false,
+      onlyRunIds: onlyRunId ? new Set([onlyRunId]) : undefined, triedRunIds: new Set() });
   }
 
   function requestQueuedDispatch(agentId: string, request: QueuedDispatchRequest) {
@@ -2567,6 +2568,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       request,
       idle: [],
       merge: (current, next) => ({
+        // A normal pass can claim the whole queue. Concurrent targeted requests
+        // may only claim their own retry rows.
+        onlyRunIds: current.onlyRunIds && next.onlyRunIds ? new Set([...current.onlyRunIds, ...next.onlyRunIds]) : undefined,
         attachSetupRequest: current.attachSetupRequest || next.attachSetupRequest,
         retryRefused: current.retryRefused || next.retryRefused,
         continuesChain: current.continuesChain && next.continuesChain,
@@ -2582,7 +2586,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     });
   }
 
-  async function runQueuedDispatchPass(agentId: string, { attachSetupRequest, retryRefused, triedRunIds }: QueuedDispatchRequest,
+  async function runQueuedDispatchPass(agentId: string, { attachSetupRequest, retryRefused, triedRunIds, onlyRunIds }: QueuedDispatchRequest,
     signal: AbortSignal) {
     // Cancelled after the pass ends: cancelRunInternal promotes the agent's
     // next queued run, which asks for another pass of this agent.
@@ -2631,8 +2635,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
 
-      const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
-      forgetSettledClaimBackoffs(agentId, queuedRuns);
+      const candidates = await listQueuedRunCandidates(agentId, cutoff);
+      forgetSettledClaimBackoffs(agentId, candidates);
+      const queuedRuns = onlyRunIds ? candidates.filter(run => onlyRunIds.has(run.id)) : candidates;
       if (queuedRuns.length === 0) return [];
       if (queuedRuns.every(run => !run.startedAt) && !await canStartNewExternalBotWork(agent)) return [];
 
@@ -2660,7 +2665,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
           void requestQueuedDispatch(agentId, { attachSetupRequest: false, retryRefused,
-            continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
+            continuesChain: true, onlyRunIds, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
         const start = await reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) });

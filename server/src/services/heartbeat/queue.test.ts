@@ -1520,6 +1520,19 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
   });
 
+  it("limits explicit admission to the observed retry even on replay", async () => {
+    const { run, agent } = await fixture("queued");
+    await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user" }).where(eq(heartbeatRuns.id, run.id));
+    const deps = callbacks(db);
+    deps.getAgent.mockResolvedValue(agent);
+    const queue = createHeartbeatQueue(db, deps);
+    expect(await queue.startNextQueuedRunForAgent(agent.id, false, false, "another-run")).toEqual([]);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    await queue.startNextQueuedRunForAgent(agent.id, false, false, run.id);
+    await queue.startNextQueuedRunForAgent(agent.id, false, false, run.id);
+    expect(deps.executeRun).toHaveBeenCalledExactlyOnceWith(run.id);
+  });
+
   it("starts each claimed run before claiming the next, within the agent's concurrency cap", async () => {
     // A claim commits a 60 s legacy controller lease that only the run's own
     // execution renews. A batch whose later claims are slow must not hold the

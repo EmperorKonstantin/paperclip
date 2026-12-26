@@ -33,6 +33,7 @@ function callbacks() {
     releaseIssueExecutionAndPromote: vi.fn(async () => undefined),
     finalizeAgentStatus: vi.fn(async () => undefined),
     getWorktreeExecutionCutoff: vi.fn(async (): Promise<Date | null> => null),
+    admitRetry: vi.fn(async (_agent: string, _run: string) => {}),
     applyRunDispatchPostCommitEffects: vi.fn<(effects: PostCommitEffect[]) => void>(),
     runDispatch: {
       nextScheduledRetryAt: vi.fn(async () => null),
@@ -588,9 +589,17 @@ describePostgres("heartbeat retry module database wiring", () => {
     const scheduled = await retries.scheduleBoundedRetry(selected.run.id, { now, delayMs: 60_000 });
     const foreign = await retries.scheduleBoundedRetry(other.run.id, { now, delayMs: 60_000 });
     if (scheduled.outcome !== "scheduled" || foreign.outcome !== "scheduled") throw new Error("Expected retries");
+    expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, expectedRunId: foreign.run.id, now }))
+      .toMatchObject({ outcome: "no_scheduled_retry" });
+    expect(deps.admitRetry).not.toHaveBeenCalled();
     expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, actor: { actorType: "user", actorId: "retry-user" }, now })).toMatchObject({
       outcome: "promoted", scheduledRetry: { runId: scheduled.run.id, status: "queued" },
     });
+    expect(deps.admitRetry).toHaveBeenCalledExactlyOnceWith(scheduled.run.agentId, scheduled.run.id);
+    expect(deps.admitRetry).toHaveBeenCalledAfter(deps.applyRunDispatchPostCommitEffects);
+    await retries.retryScheduledRetryNow({ issueId: selected.issue.id, expectedRunId: scheduled.run.id, now });
+    expect(deps.admitRetry).toHaveBeenCalledTimes(2);
+    expect(deps.admitRetry).toHaveBeenLastCalledWith(scheduled.run.agentId, scheduled.run.id);
     expect(await deps.getRun(scheduled.run.id)).toMatchObject({ contextSnapshot: {
       retryNowRequestedByActorType: "user", retryNowRequestedByActorId: "retry-user", retryNowRequestedAt: now.toISOString(),
     } });

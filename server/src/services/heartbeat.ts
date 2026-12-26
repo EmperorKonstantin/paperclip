@@ -1105,6 +1105,7 @@ export function heartbeatService(
     finalizeAgentStatus,
     getWorktreeExecutionCutoff,
     applyRunDispatchPostCommitEffects,
+    admitRetry: (agentId, runId) => startNextQueuedRunForAgent(agentId, false, false, runId),
   });
 
   const {
