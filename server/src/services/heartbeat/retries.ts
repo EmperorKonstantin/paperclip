@@ -144,6 +144,7 @@ export interface HeartbeatRetryDependencies {
     options?: { keepIdleOnFailure?: boolean; wasFirstHeartbeat?: boolean },
   ) => Promise<void>;
   getWorktreeExecutionCutoff: () => Promise<Date | null>;
+  admitRetry: (agentId: string, runId: string) => Promise<unknown>;
   applyRunDispatchPostCommitEffects: (effects: PostCommitEffect[]) => void;
 }
 
@@ -2015,6 +2016,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
   async function retryScheduledRetryNow(input: {
     issueId: string;
+    expectedRunId?: string;
     actor?: {
       actorType?: "user" | "agent" | "system";
       actorId?: string | null;
@@ -2032,13 +2034,17 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const scheduled = await getIssueRetryRun(issue.companyId, issue.id, [
       "scheduled_retry",
     ]);
-    if (!scheduled) {
+    if (!scheduled || (input.expectedRunId && scheduled.run.id !== input.expectedRunId)) {
       const alreadyPromoted = await getIssueRetryRun(
         issue.companyId,
         issue.id,
         ["queued", "running"],
       );
-      if (alreadyPromoted) {
+      if (alreadyPromoted && (!input.expectedRunId || alreadyPromoted.run.id === input.expectedRunId)) {
+        // Redelivery after a crash between durable promotion and admission.
+        if (alreadyPromoted.run.status === "queued" && input.expectedRunId) {
+          await dependencies.admitRetry(alreadyPromoted.run.agentId, alreadyPromoted.run.id);
+        }
         return {
           outcome: "already_promoted" as const,
           message: "Scheduled retry was already promoted",
@@ -2147,6 +2153,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     });
     if (promotion.outcome === "promoted") {
       applyRunDispatchPostCommitEffects(promotion.postCommitEffects);
+      // An explicit retry must not depend on the background scheduler.
+      await dependencies.admitRetry(updated.agentId, updated.id);
     }
     // Promotion can preserve this row as a cleanup wait. Read that exact run,
     // not an older cancelled retry or the pre-promotion schedule.

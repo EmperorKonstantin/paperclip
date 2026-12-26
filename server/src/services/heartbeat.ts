@@ -1105,6 +1105,12 @@ export function heartbeatService(
     finalizeAgentStatus,
     getWorktreeExecutionCutoff,
     applyRunDispatchPostCommitEffects,
+    // With the scheduler enabled its normal queue pass owns admission.
+    admitRetry: async (agentId, runId) => {
+      if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false") {
+        await startNextQueuedRunForAgent(agentId, false, false, runId);
+      }
+    },
   });
 
   const {
