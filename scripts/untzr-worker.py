@@ -35,9 +35,13 @@ def main():
                     raise RuntimeError("worker still busy")
                 return
             if not ready:
+                print("busy")
                 return
+            register()
+            print("verified", flush=True)
             sys.argv[1:] = ["/usr/bin/true"]
-        register()
+        else:
+            register()
     except (OSError, RuntimeError) as error:
         sys.exit(f"Worker isolation unavailable: {error}")
     for key in ("RUST_TEST_THREADS", "CARGO_BUILD_JOBS", "GOMAXPROCS",

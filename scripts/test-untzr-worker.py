@@ -41,7 +41,9 @@ class WorkerBoundary(unittest.TestCase):
         with patch("socket.socket") as sock, patch("os.execvp") as launch, patch("sys.argv", ["launcher", "--verify"]):
             peer = sock.return_value.__enter__.return_value
             peer.makefile.return_value.readline.return_value = b"busy\n"
-            client["main"]()
+            with patch("builtins.print") as output:
+                client["main"]()
+                output.assert_called_once_with("busy")
             peer.makefile.return_value.readline.return_value = b"unexpected\n"
             with self.assertRaises(SystemExit):
                 client["main"]()
@@ -52,7 +54,9 @@ class WorkerBoundary(unittest.TestCase):
                 patch("sys.argv", ["launcher", "--verify"]):
             peer = sock.return_value.__enter__.return_value
             peer.makefile.return_value.readline.side_effect = [b"available e2-standard-2-v1\n", client["ACK"]]
-            client["main"]()
+            with patch("builtins.print") as output:
+                client["main"]()
+                output.assert_called_once_with("verified", flush=True)
             launch.assert_called_once_with("/usr/bin/true", ["/usr/bin/true"])
 
     def test_cancelled_descendants_and_shared_memory_block_new_work(self):

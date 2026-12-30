@@ -10,7 +10,7 @@ import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
-import { manualWorkerProfile, registerWorkerCapacity, verifyWorkerBoundary } from "./services/heartbeat/worker-capacity.js";
+import { manualWorkerProfile, registerWorkerCapacity, verifyWorkerBoundary, workerBoundaryHealth } from "./services/heartbeat/worker-capacity.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime/native-runtime-response-delivery.js";
 import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
@@ -980,7 +980,7 @@ async function startServerWithDatabaseTeardown(
   const pluginWorkerManager = createPluginWorkerManager();
   const manualWorkers = manualWorkerProfile();
   if (manualWorkers && config.heartbeatSchedulerEnabled) throw new Error("Untzr workers require manual scheduling");
-  if (manualWorkers) await verifyWorkerBoundary();
+  const workerVerified = manualWorkers && await verifyWorkerBoundary();
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
@@ -2136,12 +2136,14 @@ async function startServerWithDatabaseTeardown(
         accountingHeartbeat.registerScheduledRetryCancellationWork(deliveryWork, canRun),
         registerWorkerCapacity(db as any, deliveryWork, accountingHeartbeat.dispatchCapacityWaiter, canRun),
       ];
-      server.on("close", () => { for (const worker of workers) void worker.stop(); });
+      const boundary = workerBoundaryHealth(workerVerified, (err) => logger.warn({ err }, "Worker isolation remains unverified"));
+      server.on("close", () => {
+        boundary.stop();
+        for (const worker of workers) void worker.stop();
+      });
       trackHeartbeatSchedulerWork(startupTimeline.background("manual_worker_recovery", async () => {
         await Promise.all([cleanup, ...workers.map(worker => worker.ready)]);
-        app.locals.workerCapacity = {
-          profile: "e2-standard-2-v1", isolation: "enforced", recovery: "armed", scheduler: "manual",
-        };
+        app.locals.workerCapacity = boundary.health;
       }));
     }
   }

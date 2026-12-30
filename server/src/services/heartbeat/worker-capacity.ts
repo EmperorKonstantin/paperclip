@@ -29,8 +29,42 @@ async function verifyHostCapacity() {
 export async function verifyWorkerBoundary() {
   // Verify isolation using the real launcher independently of admission.
   // It exits before exec unless the host confirms the worker limits.
-  await promisify(execFile)("/usr/bin/python3",
+  const { stdout } = await promisify(execFile)("/usr/bin/python3",
     ["-I", "-S", "/usr/local/lib/untzr-worker.py", "--verify"], { timeout: 11000 });
+  return boundaryVerified(stdout);
+}
+
+export function boundaryVerified(output: string) {
+  if (output === "busy\n") return false;
+  if (output !== "verified\n") throw new Error("Missing worker isolation proof");
+  return true;
+}
+
+// Only an occupied startup needs another probe. Never overlap probes or
+// let a failed verification promote the controller to rollout readiness.
+export function workerBoundaryHealth(verified: boolean, onError: (error: unknown) => void,
+  probe = verifyWorkerBoundary) {
+  let stopped = false;
+  let timer: NodeJS.Timeout | undefined;
+  const health = {
+    profile: "e2-standard-2-v1", isolation: verified ? "enforced" : "pending", recovery: "armed", scheduler: "manual",
+  };
+  function schedule() {
+    timer = setTimeout(async () => {
+      try {
+        if (await probe()) {
+          if (!stopped) health.isolation = "enforced";
+          return;
+        }
+      } catch (error) {
+        onError(error);
+      }
+      if (!stopped) schedule();
+    }, 30_000);
+    timer.unref();
+  }
+  if (!verified) schedule();
+  return { health, stop() { stopped = true; clearTimeout(timer); } };
 }
 
 export function workerWait(run: { status: string; runnerProfileJson: Record<string, unknown> | null }) {
