@@ -2,7 +2,7 @@ import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { settledNativeProcessCandidates } from "../native-local-process-stop.js";
 import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { agents, issues, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, issues, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
@@ -12,6 +12,26 @@ import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment
 function leaseDueAt(metadata: Record<string, unknown> | null) {
   const deferral = readLeaseReleaseDeferral(metadata);
   return deferral ? leaseReleaseRetryDueAt(deferral) : 0;
+}
+
+// A task may already point at a replacement run while the prior owner's
+// wake is still claimed. Discover each remaining obligation independently.
+function manualSettlement(db: Db) {
+  const ownsCheckout = exists(db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, heartbeatRuns.companyId),
+    or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)))));
+  const ownsWake = exists(db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, heartbeatRuns.companyId), eq(agentWakeupRequests.agentId, heartbeatRuns.agentId),
+    eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, heartbeatRuns.id),
+    inArray(agentWakeupRequests.status, ["queued", "claimed"]))));
+  const hasEphemeralLease = exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, heartbeatRuns.companyId), eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
+    eq(environmentLeases.leasePolicy, "ephemeral"))));
+  return or(
+    and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "process_lost"),
+      sql`${heartbeatRuns.resultJson}->>'manualRelease' = 'pending'`, or(ownsCheckout, ownsWake)),
+    and(eq(heartbeatRuns.status, "cancelled"), hasEphemeralLease, ownsCheckout),
+  );
 }
 
 const TERMINAL = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -97,17 +117,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
                   sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
                   : or(and(eq(heartbeatRuns.status, "running"),
                     sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
-                    manual ? and(or(
-                      and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "process_lost"),
-                        sql`${heartbeatRuns.resultJson}->>'manualRelease' = 'pending'`),
-                      and(eq(heartbeatRuns.status, "cancelled"),
-                        exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
-                          eq(environmentLeases.companyId, heartbeatRuns.companyId),
-                          eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
-                          eq(environmentLeases.leasePolicy, "ephemeral")))))),
-
-                      exists(db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, heartbeatRuns.companyId),
-                        or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)))))) : undefined),
+                    manual ? manualSettlement(db) : undefined),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: kind === "native"
             ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now() }));

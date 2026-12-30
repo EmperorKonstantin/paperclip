@@ -355,6 +355,29 @@ describe("residual recovery production matrix", () => {
     expect(coordinator.nextWakeAt()).toBeNull();
   });
 
+  it.each([false, true])("manual recovery respects moved issue and wake ownership (wake moved=%s)", async moved => {
+    const f = await fixture();
+    const [old, next] = await db.insert(heartbeatRuns).values(["failed", "queued"].map(status => ({
+      companyId: f.companyId, agentId: f.agent.id, status, runtimeMode: "legacy" as const,
+      ...(status === "failed" ? { errorCode: "process_lost", resultJson: { manualRelease: "pending" } } : {}),
+    }))).returning();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agent.id,
+      runId: moved ? next.id : old.id, status: "claimed", source: "automation", reason: "manual-restart",
+      requestedByActorType: "system", requestedByActorId: f.actorId, payload: { issueId: f.issue.id } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(eq(heartbeatRuns.id, old.id));
+    await db.update(issues).set({ checkoutRunId: moved ? old.id : next.id, executionRunId: next.id })
+      .where(eq(issues.id, f.issue.id));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await advance(31_000);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0].status)
+      .toBe(moved ? "claimed" : "failed");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ checkoutRunId: moved ? null : next.id, executionRunId: next.id });
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
   it("manual recovery finishes an interrupted checkout release after lease cleanup, preserving a new owner", async () => {
     const f = await fixture();
     const [failed, replacement] = await db.insert(heartbeatRuns).values(["failed", "queued"].map(status => ({

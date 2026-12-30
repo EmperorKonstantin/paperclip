@@ -1561,6 +1561,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     wakeupRequestId: string | null | undefined,
     status: string,
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
+    expected?: { id: string; companyId: string; agentId: string },
   ) {
     if (!wakeupRequestId) return;
     await db.transaction(async tx => {
@@ -1568,6 +1569,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         runId: agentWakeupRequests.runId, issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'` })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
       if (!current || current.status === "cancelled") return;
+      if (expected && (current.runId !== expected.id || current.companyId !== expected.companyId
+        || current.agentId !== expected.agentId || !["queued", "claimed"].includes(current.status))) return;
       if (current.status !== (patch?.status ?? status) || patch?.payload !== undefined || patch?.runId !== undefined) {
         const runId = patch?.runId ?? current.runId;
         const issueId = current.issueId && /^[0-9a-f-]{36}$/i.test(current.issueId) ? current.issueId : undefined;

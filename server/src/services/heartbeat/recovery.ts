@@ -3010,7 +3010,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       await setWakeupStatus(run.wakeupRequestId, "failed", {
         finishedAt: now,
         error: shouldRetry ? `${baseMessage}; retrying once` : baseMessage,
-      });
+      }, options.manual ? run : undefined);
       if (!finalizedRun) finalizedRun = await getRun(run.id);
       if (!finalizedRun) continue;
       finalizedRun =
@@ -3267,7 +3267,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             }
             await setWakeupStatus(run.wakeupRequestId, "failed", {
               finishedAt: run.finishedAt ?? new Date(), error: run.error ?? "process_lost",
-            });
+            }, run);
             await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
               status: run.status, failureReason: run.error ?? undefined });
             await releaseIssueExecutionAndPromote(run, { releaseOnly: true });
