@@ -46,6 +46,7 @@ import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import {
   LEGACY_LIVE_OWNER_SETTLE_GRACE_MS,
+  finishedLegacyControllerOwnerStamp,
   handoffLegacyControllerPreparation,
   legacyControllerBootId,
   liveLegacyControllerExpiresAt,
@@ -3235,10 +3236,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
       eq(environmentLeases.status, "active"))).limit(1);
+    // Revocation rotates the live lease fence. Only a terminal run can
+    // use the original process identity to prove the former owner gone.
+    const controller = finishedLegacyControllerOwnerStamp(run);
     if (held || activeRunExecutions.has(run.id) || runningProcesses.has(run.id) || adapterExecutionControls.has(run.id)
       || await liveLegacyControllerExpiresAt(db, run)
       || (run.controllerProcess != null && run.controllerBootId !== legacyControllerBootId
-        && (await proveLegacyController(run))?.verdict !== "gone")
+        && (!controller || (await proveOwnerGone(controller)).verdict !== "gone"))
       || ((run.processPid != null || run.processGroupId != null)
         && (await proveRunProcessGone(run, "legacy_run_process"))?.verdict !== "gone")) {
       defer(Date.now() + 60_000);

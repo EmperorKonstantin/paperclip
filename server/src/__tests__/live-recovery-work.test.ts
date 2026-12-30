@@ -396,10 +396,16 @@ describe("residual recovery production matrix", () => {
     expect(coordinator.nextWakeAt()).toBeNull();
   });
 
-  it("manual recovery releases a cancelled checkout after a crash following ephemeral cleanup", async () => {
+  it.each(["absent", "revoked", "live", "unknown"])(
+    "manual recovery releases a cancelled checkout only for a settled controller (%s)", async owner => {
     const f = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
       runtimeMode: "legacy", status: "cancelled", controllerBootId: randomUUID(),
+      // Lease revocation rotates the fence but preserves the original controller.
+      controllerProcess: owner === "absent" ? null : {
+        bootId: randomUUID(), pid: owner === "live" ? process.pid : process.pid + 10_000_000,
+        hostHash: owner === "unknown" ? "unknown" : currentProcessSpaceHash(), processStartedAt: null,
+      },
       controllerLeaseExpiresAt: new Date(0), executionStage: "preparing" }).returning();
     await db.update(issues).set({ checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, f.issue.id));
     await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: run.id,
@@ -408,9 +414,13 @@ describe("residual recovery production matrix", () => {
     const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
     await work.ready;
     await advance(31_000);
-    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({
-      checkoutRunId: null, executionRunId: null,
-    });
+    const issue = (await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0];
+    if (owner === "live" || owner === "unknown") {
+      expect(issue).toMatchObject({ checkoutRunId: run.id, executionRunId: run.id });
+      expect(coordinator.nextWakeAt()).not.toBeNull();
+      return;
+    }
+    expect(issue).toMatchObject({ checkoutRunId: null, executionRunId: null });
     expect((await getRun(run.id)).status).toBe("cancelled");
     expect(coordinator.nextWakeAt()).toBeNull();
   });
