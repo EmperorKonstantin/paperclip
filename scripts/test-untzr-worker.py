@@ -37,6 +37,24 @@ class WorkerBoundary(unittest.TestCase):
                 client["main"]()
             launch.assert_not_called()
 
+    def test_controller_can_recover_while_busy_but_rejects_unknown_isolation(self):
+        with patch("socket.socket") as sock, patch("os.execvp") as launch, patch("sys.argv", ["launcher", "--verify"]):
+            peer = sock.return_value.__enter__.return_value
+            peer.makefile.return_value.readline.return_value = b"busy\n"
+            client["main"]()
+            peer.makefile.return_value.readline.return_value = b"unexpected\n"
+            with self.assertRaises(SystemExit):
+                client["main"]()
+            launch.assert_not_called()
+
+    def test_controller_executes_probe_in_worker_leaf_when_free(self):
+        with patch("socket.socket") as sock, patch("os.execvp") as launch, patch.dict(os.environ), \
+                patch("sys.argv", ["launcher", "--verify"]):
+            peer = sock.return_value.__enter__.return_value
+            peer.makefile.return_value.readline.side_effect = [b"available e2-standard-2-v1\n", client["ACK"]]
+            client["main"]()
+            launch.assert_called_once_with("/usr/bin/true", ["/usr/bin/true"])
+
     def test_cancelled_descendants_and_shared_memory_block_new_work(self):
         with TemporaryDirectory() as tmp, patch("pathlib.Path.read_text", autospec=True) as read:
             parent = Path(tmp)

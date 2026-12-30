@@ -19,17 +19,18 @@ export function manualWorkerProfile(env = process.env) {
   return true;
 }
 
-// Probe with a real disposable child. The launcher exits before exec unless
-// the host has verified membership and the entire worker limit contract.
+// Only admission requires a free slot. A busy worker surviving restart
+// must not prevent the controller from starting its recovery services.
 async function verifyHostCapacity() {
   await promisify(execFile)("/usr/bin/python3",
     ["-I", "-S", "/usr/local/lib/untzr-worker.py", "--capacity"], { timeout: 5500 });
 }
 
 export async function verifyWorkerBoundary() {
-  await verifyHostCapacity();
+  // Verify isolation using the real launcher independently of admission.
+  // It exits before exec unless the host confirms the worker limits.
   await promisify(execFile)("/usr/bin/python3",
-    ["-I", "-S", "/usr/local/lib/untzr-worker.py", "/usr/bin/true"], { timeout: 7000 });
+    ["-I", "-S", "/usr/local/lib/untzr-worker.py", "--verify"], { timeout: 11000 });
 }
 
 export function workerWait(run: { status: string; runnerProfileJson: Record<string, unknown> | null }) {

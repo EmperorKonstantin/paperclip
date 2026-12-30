@@ -13,9 +13,12 @@ def register(probe=False):
         client.connect(SOCKET)
         if probe:
             client.sendall(b"capacity e2-standard-2-v1\n")
-            if client.makefile("rb").readline(64) != b"available e2-standard-2-v1\n":
+            reply = client.makefile("rb").readline(64)
+            if reply == b"busy\n":
+                return False
+            if reply != b"available e2-standard-2-v1\n":
                 raise RuntimeError("worker capacity unavailable")
-            return
+            return True
         client.sendall(b"register e2-standard-2-v1\n")
         if client.makefile("rb").readline(len(ACK) + 1) != ACK:
             raise RuntimeError("host did not verify the worker cgroup")
@@ -23,8 +26,17 @@ def register(probe=False):
 
 def main():
     try:
-        if sys.argv[1:] == ["--capacity"]:
-            return register(probe=True)
+        if sys.argv[1:] in (["--capacity"], ["--verify"]):
+            # The authenticated host verifies the controller and all hard
+            # limits before reporting busy. Recheck availability at dispatch.
+            ready = register(probe=True)
+            if sys.argv[1] == "--capacity":
+                if not ready:
+                    raise RuntimeError("worker still busy")
+                return
+            if not ready:
+                return
+            sys.argv[1:] = ["/usr/bin/true"]
         register()
     except (OSError, RuntimeError) as error:
         sys.exit(f"Worker isolation unavailable: {error}")

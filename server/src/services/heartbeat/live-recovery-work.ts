@@ -207,6 +207,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
     }, canRun);
   }
   const workers = manual ? [
+    register(DELIVERY_QUEUES.strandedAgentStatus, "agent"),
     register(DELIVERY_QUEUES.activeExecutionRecovery, "active"),
     register(DELIVERY_QUEUES.orphanActiveLeases, "orphanLease"),
   ] : [register(DELIVERY_QUEUES.nativeProcessSessions, "native"),

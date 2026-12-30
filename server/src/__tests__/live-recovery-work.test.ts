@@ -342,6 +342,19 @@ describe("residual recovery production matrix", () => {
     } finally { vi.unstubAllEnvs(); }
   });
 
+  it("manual recovery reconciles a stranded agent after its failed run lost the controller", async () => {
+    const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      status: "failed", errorCode: "process_lost", finishedAt: old });
+    await db.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await vi.waitFor(async () => expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0].status)
+      .not.toBe("running"));
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
   it("manual recovery finishes an interrupted checkout release after lease cleanup, preserving a new owner", async () => {
     const f = await fixture();
     const [failed, replacement] = await db.insert(heartbeatRuns).values(["failed", "queued"].map(status => ({

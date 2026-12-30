@@ -380,8 +380,9 @@ const heartbeatRunIssueControlColumns = {
         then jsonb_build_object('firstTurnQueuedInput', ${heartbeatRuns.contextSnapshot}->'firstTurnQueuedInput') else '{}'::jsonb end
     else null end`,
   runnerProfileJson: sql<Record<string, unknown> | null>`case when jsonb_typeof(${heartbeatRuns.runnerProfileJson}) = 'object'
-    then jsonb_build_object('capacityRetryAt', ${heartbeatRuns.runnerProfileJson}->'capacityRetryAt',
-      'adapterDispatch', jsonb_build_object('adapterType', ${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->'adapterType'))
+    then jsonb_build_object('adapterDispatch', jsonb_build_object('adapterType', ${heartbeatRuns.runnerProfileJson}->'adapterDispatch'->'adapterType'))
+      || case when ${heartbeatRuns.status} = 'queued' and jsonb_typeof(${heartbeatRuns.runnerProfileJson}->'capacityRetryAt') = 'string'
+        then jsonb_build_object('capacityRetryAt', ${heartbeatRuns.runnerProfileJson}->'capacityRetryAt') else '{}'::jsonb end
     else null end`,
 } as const;
 
