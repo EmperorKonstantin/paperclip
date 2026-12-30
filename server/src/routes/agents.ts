@@ -1,3 +1,4 @@
+import { workerWait } from "../services/heartbeat/worker-capacity.js";
 import { z } from "zod";
 import { resolveLoginEnvironmentTarget } from "../services/login-environment.js";
 import { supportsUnscopedHeartbeat } from "../services/heartbeat-policy.js";
@@ -7457,7 +7458,7 @@ export function agentRoutes(
       run.companyId,
       run.id,
       redactCurrentUserValue(
-        { ...decoratedRun, execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
+        { ...decoratedRun, ...workerWait(run), execution: await executionProjectionForRun(db, run.companyId, run.id), identityHistory: await listRunIdentityContexts(db, run.companyId, run.id), retryExhaustedReason, outputSilence: await heartbeat.buildRunOutputSilence(run) },
         await getCurrentUserRedactionOptions(),
       ),
       req.actor.type === "board" ? getActorInfo(req).actorId : null,

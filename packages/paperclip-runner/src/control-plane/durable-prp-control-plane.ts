@@ -5253,7 +5253,9 @@ export function spawnRunner(options: {
     atomicPrivateWrite(stdoutPath, "");
     atomicPrivateWrite(stderrPath, "");
   }
-  const child = spawn(command, args, {
+  const isolated = process.env.PAPERCLIP_UNTZR_WORKER_PROFILE === "e2-standard-2-v1";
+  const child = spawn(isolated ? "/usr/bin/python3" : command,
+    isolated ? ["-I", "-S", "/usr/local/lib/untzr-worker.py", command, ...args] : args, {
     cwd: packageRoot,
     env: environment,
     detached,

@@ -2532,7 +2532,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   }
 
   async function recoverActiveExecutions(scope: RecoveryScope = {}, options: {
-    staleThresholdMs?: number; resumedRunIds?: Set<string>;
+    staleThresholdMs?: number; resumedRunIds?: Set<string>; manual?: boolean;
   } = {}) {
     const now = new Date();
     const staleThresholdMs = options.staleThresholdMs ?? 5 * 60_000;
@@ -2756,6 +2756,14 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         && (await settleOwnableKind(db, "legacy_controller_lease", { runIds: [run.id] })).length > 0)) {
         scope.onDeferredDeadline?.(legacyLease.getTime()); continue;
       }
+      if (options.manual && legacyControllerProof && !legacyControllerGone) {
+        if (legacyControllerProof.verdict === "unprovable") {
+          logger.warn({ runId: run.id, reason: legacyControllerProof.reason },
+            "Cannot verify former controller ownership. Check its host before stopping this run.");
+        }
+        scope.onDeferredDeadline?.(Date.now() + 60_000);
+        continue;
+      }
       // The lease lapsed, but its owner is another server process that is
       // proven alive: two servers serve together during every upgrade, and a
       // slow database can hold a renewal past the lease. The owner stops and
@@ -2871,7 +2879,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         readNonEmptyString(runContext.wakeReason) === "issue_monitor_due" &&
         monitorNextCheckAt !== undefined &&
         (!monitorNextCheckAt || monitorNextCheckAt.getTime() <= now.getTime());
-      const reclaimPortablePreparation = priorBootSetupExpired && adapterType === "paperclip_runner" && run.scopeKind === "issue" && run.issueId
+      const reclaimPortablePreparation = !options.manual && priorBootSetupExpired && adapterType === "paperclip_runner" && run.scopeKind === "issue" && run.issueId
         ? portableTaskPreparationLeaseId(db, run) : undefined;
       const revokedState = await revokeExpiredLegacyControllerWithState(db, run, reclaimPortablePreparation);
       if (!revokedState) continue;
@@ -2923,7 +2931,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       const controllerReplaced = run.runtimeMode === "legacy" && !!run.controllerBootId
         && run.controllerBootId !== legacyControllerBootId;
       const conversationContinuationEligible = await runUsedConversationAdapter(db, settledRun);
-      const shouldRetry =
+      const shouldRetry = !options.manual &&
         !await pendingCaseHandoffForRun(db, run.id, run.companyId) &&
         // Process loss spends the durable failure retry budget that
         // enqueueProcessLossRetry schedules against. Checking it here
@@ -3016,7 +3024,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       });
 
       let retriedRun: typeof heartbeatRuns.$inferSelect | null = null;
-      const retryAgent = await getAgent(run.agentId);
+      const retryAgent = options.manual ? null : await getAgent(run.agentId);
       if (shouldRetry) {
         if (retryAgent) {
           retriedRun = await enqueueProcessLossRetry(
@@ -3035,7 +3043,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       }
 
       if (!retriedRun) {
-        await releaseIssueExecutionAndPromote(finalizedRun);
+        if (options.manual) await releaseIssueExecutionAndPromote(finalizedRun, { releaseOnly: true });
+        else await releaseIssueExecutionAndPromote(finalizedRun);
       }
 
       await appendRunEvent(finalizedRun, {
@@ -3055,7 +3064,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       await finalizeAgentStatus(run.agentId, "failed", baseMessage, {
         wasFirstHeartbeat: timerClaimWasFirstHeartbeat(settledRun),
       });
-      await startNextQueuedRunForAgent(run.agentId);
+      if (!options.manual) await startNextQueuedRunForAgent(run.agentId);
       runningProcesses.delete(run.id);
       reaped.push(run.id);
     }
@@ -3218,11 +3227,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   }
 
   function registerResidualRecoveryWork(coordinator: Parameters<typeof registerLiveRecoveryWork>[1],
-    canRun: () => boolean, enabled: () => Promise<boolean>) {
+    canRun: () => boolean, enabled: () => Promise<boolean>, manual = false) {
     return registerLiveRecoveryWork(db, coordinator, {
       native: scope => resumeRetryableNativeProcessSessions(scope),
       question: recoverQuestionCancellationRequests,
-      active: scope => recoverActiveExecutions(scope),
+      active: scope => recoverActiveExecutions(scope, { manual }),
       settled: async scope => {
         if (!scope.runId || activeRunExecutions.has(scope.runId) || runningProcesses.has(scope.runId)
           || adapterExecutionControls.has(scope.runId)) {
@@ -3233,13 +3242,32 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (outcome !== "pending" && remoteStop) await acknowledgeRemoteStop(scope.runId, scope.companyId);
         return outcome;
       },
-      orphanLease: scope => sweepOrphanedActiveLeases({ ...scope, backoffMs: 5 * 60_000 }),
+      orphanLease: async scope => {
+        const result = await sweepOrphanedActiveLeases({ ...scope, backoffMs: 5 * 60_000 });
+        if (!manual || !scope.runId || !scope.leaseId) return result;
+        const [active] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, scope.companyId), eq(environmentLeases.id, scope.leaseId),
+          eq(environmentLeases.status, "active"), eq(environmentLeases.heartbeatRunId, scope.runId)));
+        if (active) {
+          // The scheduler's ownership watch is absent. Re-prove this holder
+          // if it dies without writing another event.
+          scope.onDeferredDeadline(Date.now() + 60_000);
+        } else if (result.recovered && !activeRunExecutions.has(scope.runId)
+          && !runningProcesses.has(scope.runId) && !adapterExecutionControls.has(scope.runId)) {
+          const run = await getRun(scope.runId);
+          if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "cancelled"
+            && (!run.processPid && !run.processGroupId || (await proveRunProcessGone(run, "legacy_run_process")).verdict === "gone")) {
+            await releaseIssueExecutionAndPromote(run, { releaseOnly: true });
+          }
+        }
+        return result;
+      },
       shutdown: scope => sweepLegacyShutdownWorkspaceSettlements(db, new Date(), scope),
       agent: scope => createHeartbeatAgentStatus(db).reconcileStrandedAgentStatuses(() => new Set([
         ...activeRunExecutions, ...runningProcesses.keys(), ...adapterExecutionControls.keys(),
       ]), scope),
       enabled,
-    }, canRun);
+    }, canRun, manual);
   }
 
   return {

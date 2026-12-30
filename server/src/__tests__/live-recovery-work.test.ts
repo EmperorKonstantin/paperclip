@@ -1,3 +1,4 @@
+import { admitWorker, registerWorkerCapacity, workerWait } from "../services/heartbeat/worker-capacity.js";
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -285,6 +286,64 @@ describe("residual recovery production matrix", () => {
     expect((await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.id} <> ${run.id}`)).every(row => row.status === "failed")).toBe(true);
     await quiet();
   });
+  it("manual capacity serializes competing agents and restores the waiting deadline after restart", async () => {
+    const first = await fixture(), second = await fixture();
+    const rows = await db.insert(heartbeatRuns).values([first, second].map(f => ({
+      companyId: f.companyId, agentId: f.agent.id, status: "queued", runtimeMode: "legacy" as const,
+    }))).returning();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    for (const [key, value] of Object.entries({ PROFILE: "e2-standard-2-v1", SLOTS: "1", MEMORY_MIB: "3584", TEST_THREADS: "1" }))
+      vi.stubEnv("PAPERCLIP_UNTZR_WORKER_" + key, value);
+    vi.stubEnv("PAPERCLIP_UNTZR_MIN_AVAILABLE_MIB", "1536");
+    try {
+      const claim = (row: typeof rows[number]) => db.transaction(async tx => {
+        if (!await admitWorker(tx, row, "process", async () => "MemAvailable: 4194304 kB")) return;
+        await tx.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, row.id));
+      });
+      await Promise.all(rows.map(claim));
+      const updated = await db.select().from(heartbeatRuns);
+      expect(updated.filter(row => row.status === "running")).toHaveLength(1);
+      const waiting = updated.find(row => row.status === "queued")!;
+      expect(workerWait(waiting)).toEqual({ queueReason: "worker_capacity",
+        capacityRetryAt: new Date(Date.now() + 30_000).toISOString() });
+      vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", randomUUID());
+      const coordinatorRun = { ...waiting, agentId: process.env.PAPERCLIP_UNTZR_DAEMON_AGENT_ID! };
+      expect(await db.transaction(tx => admitWorker(tx, coordinatorRun, "process"))).toBe(true);
+      vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", "");
+      const dispatch = vi.fn(async () => claim(waiting));
+      await registerWorkerCapacity(db, coordinator, dispatch, () => true).ready;
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.status, "running"));
+      await advance(65_000);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(waiting.agentId, waiting.id);
+      expect(workerWait(await getRun(waiting.id))).toEqual({});
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each(["running", "cancelled"])("manual recovery settles a lost %s owner without replay", async status => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status,
+      runtimeMode: "legacy", responsibleUserId: f.actorId, controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(0),
+      executionStage: "preparing", startedAt: new Date(Date.now() - 360_000) }).returning();
+    await db.update(issues).set({ checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, f.issue.id));
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: run.id,
+      status: "active", leasePolicy: "ephemeral" }).returning();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    work.wake();
+    await advance(31_000);
+    expect((await getRun(run.id)).status).toBe(status === "running" ? "failed" : "cancelled");
+    expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id)))[0].status).not.toBe("active");
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({
+      checkoutRunId: null, executionRunId: null,
+    });
+    const passesBeforeIdle = timeline.length;
+    await advance(120_000);
+    expect(timeline).toHaveLength(passesBeforeIdle);
+  });
+
   it("preserves a fresh foreign controller until exact expiry and admits one process retry across two owners", async () => {
     const f = await fixture(), expiry = new Date(Date.now() + 3_000);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "running",

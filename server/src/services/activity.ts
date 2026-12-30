@@ -527,6 +527,8 @@ export function activityService(db: Db) {
       const runsQuery = db
         .select({
           runId: heartbeatRuns.id,
+          queueReason: sql<string | null>`case when ${heartbeatRuns.status} = 'queued'
+            and ${heartbeatRuns.runnerProfileJson}->>'capacityRetryAt' is not null then 'worker_capacity' end`,
           runtimeMode: heartbeatRuns.runtimeMode,
           wakeupRequestId: heartbeatRuns.wakeupRequestId,
           status: heartbeatRuns.status,

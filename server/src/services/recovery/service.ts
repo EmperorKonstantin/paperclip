@@ -4096,6 +4096,11 @@ export function recoveryService(
     )).limit(1);
     if (!run || run.runtimeMode === "native" || run.status !== "succeeded") return "skipped" as const;
     const context = parseObject(run.contextSnapshot);
+    // A manual task Retry authorizes one attempt. A successful retry that
+    // leaves an open issue must not create a second automatic repair run.
+    if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false" && readNonEmptyString(context.taskRetryRequestId)) {
+      return "skipped" as const;
+    }
     const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
     if (!issueId) return "skipped" as const;
     const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).limit(1);
