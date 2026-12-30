@@ -7,10 +7,15 @@ SOCKET = "/run/untzr/worker.sock"
 ACK = b"enforced e2-standard-2-v1 3758096384\n"
 
 
-def register():
+def register(probe=False):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         client.settimeout(5)
         client.connect(SOCKET)
+        if probe:
+            client.sendall(b"capacity e2-standard-2-v1\n")
+            if client.makefile("rb").readline(64) != b"available e2-standard-2-v1\n":
+                raise RuntimeError("worker capacity unavailable")
+            return
         client.sendall(b"register e2-standard-2-v1\n")
         if client.makefile("rb").readline(len(ACK) + 1) != ACK:
             raise RuntimeError("host did not verify the worker cgroup")
@@ -18,6 +23,8 @@ def register():
 
 def main():
     try:
+        if sys.argv[1:] == ["--capacity"]:
+            return register(probe=True)
         register()
     except (OSError, RuntimeError) as error:
         sys.exit(f"Worker isolation unavailable: {error}")

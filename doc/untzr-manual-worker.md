@@ -42,7 +42,11 @@ For each admission, require 5120 MiB host MemAvailable to cover a full
 6144 MiB ceiling and at most 2048 MiB in use after excluding inactive
 file cache. The 6144 MiB shared parent then has room for the worker
 and another 512 MiB of controller growth. A missing or unreadable limit
-keeps the run queued. A running agent occupies the slot according to
+keeps the run queued. The controller also asks the host for a capacity
+probe before claiming the slot. The host verifies the shared parent's
+usage and requires the worker service to contain just its sleep process.
+A worker still exiting after cancellation keeps the slot occupied.
+A running agent occupies the slot according to
 its dispatch record, even after its adapter changes.
 
 On the resized pilot the guest reported 7947 MiB usable and 6784 MiB

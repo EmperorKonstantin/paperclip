@@ -3229,6 +3229,24 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     return { reaped: reaped.length, runIds: reaped };
   }
 
+  // Checkout ownership remains a durable obligation even if a second
+  // restart interrupts cancellation after the last active lease is released.
+  async function finishCancelledCheckout(run: HeartbeatRun, defer: (at: number) => void) {
+    const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
+      eq(environmentLeases.status, "active"))).limit(1);
+    if (held || activeRunExecutions.has(run.id) || runningProcesses.has(run.id) || adapterExecutionControls.has(run.id)
+      || await liveLegacyControllerExpiresAt(db, run)
+      || (run.controllerProcess != null && run.controllerBootId !== legacyControllerBootId
+        && (await proveLegacyController(run))?.verdict !== "gone")
+      || ((run.processPid != null || run.processGroupId != null)
+        && (await proveRunProcessGone(run, "legacy_run_process"))?.verdict !== "gone")) {
+      defer(Date.now() + 60_000);
+      return;
+    }
+    await releaseIssueExecutionAndPromote(run, { releaseOnly: true });
+  }
+
   function registerResidualRecoveryWork(coordinator: Parameters<typeof registerLiveRecoveryWork>[1],
     canRun: () => boolean, enabled: () => Promise<boolean>, manual = false) {
     return registerLiveRecoveryWork(db, coordinator, {
@@ -3237,6 +3255,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       active: async scope => {
         if (manual && scope.runId) {
           const run = await getRun(scope.runId);
+          if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "cancelled") {
+            await finishCancelledCheckout(run, scope.onDeferredDeadline);
+            return;
+          }
           if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "failed"
             && run.errorCode === "process_lost" && run.resultJson?.manualRelease === "pending") {
             if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id) || adapterExecutionControls.has(run.id)) {
@@ -3277,10 +3299,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         } else if (result.recovered && !activeRunExecutions.has(scope.runId)
           && !runningProcesses.has(scope.runId) && !adapterExecutionControls.has(scope.runId)) {
           const run = await getRun(scope.runId);
-          if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "cancelled"
-            && ((run.processPid == null && run.processGroupId == null)
-              || (await proveRunProcessGone(run, "legacy_run_process"))?.verdict === "gone")) {
-            await releaseIssueExecutionAndPromote(run, { releaseOnly: true });
+          if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "cancelled") {
+            await finishCancelledCheckout(run, scope.onDeferredDeadline);
           }
         }
         return result;

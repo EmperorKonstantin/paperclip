@@ -21,7 +21,13 @@ export function manualWorkerProfile(env = process.env) {
 
 // Probe with a real disposable child. The launcher exits before exec unless
 // the host has verified membership and the entire worker limit contract.
+async function verifyHostCapacity() {
+  await promisify(execFile)("/usr/bin/python3",
+    ["-I", "-S", "/usr/local/lib/untzr-worker.py", "--capacity"], { timeout: 5500 });
+}
+
 export async function verifyWorkerBoundary() {
+  await verifyHostCapacity();
   await promisify(execFile)("/usr/bin/python3",
     ["-I", "-S", "/usr/local/lib/untzr-worker.py", "/usr/bin/true"], { timeout: 7000 });
 }
@@ -42,7 +48,8 @@ const retryAt = sql<string>`${heartbeatRuns.runnerProfileJson}->>'capacityRetryA
 // Inside Docker's private cgroup namespace the root is the controller leaf.
 // The host helper verifies the shared 6144 MiB parent. Allow a full worker
 // plus 512 MiB controller growth, discounting only reclaimable inactive file.
-export async function workerHeadroom(read = (path: string) => readFile(path, "utf8")) {
+export async function workerHeadroom(read = (path: string) => readFile(path, "utf8"),
+  probe = verifyHostCapacity) {
   try {
     const [memory, current, stats, limit] = await Promise.all([
       read("/proc/meminfo"), read("/sys/fs/cgroup/memory.current"),
@@ -51,8 +58,12 @@ export async function workerHeadroom(read = (path: string) => readFile(path, "ut
     const available = Number(/^MemAvailable:\s+(\d+) kB$/m.exec(memory)?.[1]);
     const inactive = Number(/^inactive_file (\d+)$/m.exec(stats)?.[1]);
     const used = Number(current.trim());
-    return Number(limit.trim()) === 6144 * 2 ** 20 && used > 0 && inactive <= used
-      && used - inactive <= 2048 * 2 ** 20 && available >= (3584 + 1536) * 1024;
+    if (!(Number(limit.trim()) === 6144 * 2 ** 20 && used > 0 && inactive <= used
+      && used - inactive <= 2048 * 2 ** 20 && available >= (3584 + 1536) * 1024)) return false;
+    // The host sees all siblings and descendants, including cancelled work
+    // still shutting down outside Docker's private cgroup namespace.
+    await probe();
+    return true;
   } catch {
     return false;
   }

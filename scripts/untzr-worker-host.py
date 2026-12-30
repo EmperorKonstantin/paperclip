@@ -11,12 +11,29 @@ LIMITS = {"memory.max": "3758096384", "memory.swap.max": "0",
           "memory.oom.group": "1", "cpu.max": "100000 100000"}
 
 
+def available(parent, workers):
+    # The systemd service owns a single sleep process. Include descendants
+    # of cancelled runs even when no running database row remains.
+    if (workers / "pids.current").read_text().strip() != "1":
+        return False
+    pids = (workers / "cgroup.procs").read_text().split()
+    if len(pids) != 1 or Path("/proc", pids[0], "comm").read_text().strip() != "sleep":
+        return False
+    used = int((parent / "memory.current").read_text())
+    stats = dict(line.split() for line in (parent / "memory.stat").read_text().splitlines())
+    inactive = int(stats["inactive_file"])
+    return (parent / "memory.max").read_text().strip() == "6442450944" and (
+        0 <= inactive <= used and used - inactive <= 2048 * 1024**2
+    )
+
+
 def register(peer, source, workers, uid):
     peer.settimeout(3)
     pid, caller, _ = struct.unpack("3i", peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if pid <= 1 or caller != uid or source == workers:
         raise PermissionError("invalid worker caller")
-    if peer.makefile("rb").readline(64) != b"register e2-standard-2-v1\n":
+    request = peer.makefile("rb").readline(64)
+    if request not in (b"register e2-standard-2-v1\n", b"capacity e2-standard-2-v1\n"):
         raise ValueError("unknown profile")
     # Read through a pinned proc directory. A replacement PID cannot satisfy
     # the post-migration verification on the original process.
@@ -34,6 +51,10 @@ def register(peer, source, workers, uid):
         check_limits()
         if membership() != f"0::/{source.relative_to(ROOT)}":
             raise PermissionError("caller is outside the pilot")
+        if request == b"capacity e2-standard-2-v1\n":
+            ready = workers.parent == source.parent and available(source.parent, workers)
+            peer.sendall(b"available e2-standard-2-v1\n" if ready else b"busy\n")
+            return
         (workers / "cgroup.procs").write_text(str(pid))
         if membership() != f"0::/{workers.relative_to(ROOT)}":
             raise RuntimeError("worker migration failed")

@@ -97,8 +97,15 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
                   sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
                   : or(and(eq(heartbeatRuns.status, "running"),
                     sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
-                    manual ? and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "process_lost"),
-                      sql`${heartbeatRuns.resultJson}->>'manualRelease' = 'pending'`,
+                    manual ? and(or(
+                      and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "process_lost"),
+                        sql`${heartbeatRuns.resultJson}->>'manualRelease' = 'pending'`),
+                      and(eq(heartbeatRuns.status, "cancelled"),
+                        exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+                          eq(environmentLeases.companyId, heartbeatRuns.companyId),
+                          eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
+                          eq(environmentLeases.leasePolicy, "ephemeral")))))),
+
                       exists(db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, heartbeatRuns.companyId),
                         or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)))))) : undefined),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);

@@ -26,6 +26,30 @@ class WorkerBoundary(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 host["pilot_source"](parent)
 
+    def test_probe_never_runs_the_target(self):
+        with patch("socket.socket") as sock, patch("os.execvp") as launch, patch("sys.argv", ["launcher", "--capacity"]):
+            peer = sock.return_value.__enter__.return_value
+            peer.makefile.return_value.readline.return_value = b"available e2-standard-2-v1\n"
+            client["main"]()
+            peer.sendall.assert_called_once_with(b"capacity e2-standard-2-v1\n")
+            peer.makefile.return_value.readline.return_value = b"busy\n"
+            with self.assertRaises(SystemExit):
+                client["main"]()
+            launch.assert_not_called()
+
+    def test_cancelled_descendants_and_shared_memory_block_new_work(self):
+        with TemporaryDirectory() as tmp, patch("pathlib.Path.read_text", autospec=True) as read:
+            parent = Path(tmp)
+            group = parent / "worker"
+            values = {"memory.max": "6442450944", "memory.current": "2147483648",
+                      "memory.stat": "inactive_file 0", "pids.current": "1", "cgroup.procs": "42", "comm": "sleep"}
+            read.side_effect = lambda path: values[path.name]
+            self.assertTrue(host["available"](parent, group))
+            for key, invalid in (("pids.current", "2"), ("memory.current", "2147483649"),
+                                 ("memory.max", "max"), ("comm", "worker")):
+                with patch.dict(values, {key: invalid}):
+                    self.assertFalse(host["available"](parent, group))
+
     def test_no_exec_without_exact_ack(self):
         for response in (b"", b"enforced\n", b"enforced e2-standard-2-v1 999\n"):
             with patch("socket.socket") as sock, patch("os.execvp") as launch:

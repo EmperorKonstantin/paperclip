@@ -287,13 +287,16 @@ describe("residual recovery production matrix", () => {
     await quiet();
   });
   it("manual capacity reserves parent and host headroom independently and rejects missing limits", async () => {
+    const probe = vi.fn(async () => {});
     const sample = (mib: number, host: number, limit = "6442450944") => workerHeadroom(async path => {
       if (path.endsWith("memory.max")) return limit;
       if (path.endsWith("memory.stat")) return "inactive_file 1048576";
       if (path.endsWith("memory.current")) return String((mib + 1) * 2 ** 20);
       return `MemAvailable: ${host * 1024} kB`;
-    });
+    }, probe);
     expect(await sample(2048, 5120)).toBe(true);
+    probe.mockRejectedValueOnce(new Error("cancelled worker still alive"));
+    expect(await sample(512, 6000)).toBe(false);
     expect(await sample(2049, 6000)).toBe(false);
     expect(await sample(512, 5119)).toBe(false);
     expect(await sample(512, 6000, "max")).toBe(false);
@@ -354,6 +357,25 @@ describe("residual recovery production matrix", () => {
       checkoutRunId: null, executionRunId: replacement.id,
     });
     expect((await getRun(replacement.id)).status).toBe("queued");
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
+  it("manual recovery releases a cancelled checkout after a crash following ephemeral cleanup", async () => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      runtimeMode: "legacy", status: "cancelled", controllerBootId: randomUUID(),
+      controllerLeaseExpiresAt: new Date(0), executionStage: "preparing" }).returning();
+    await db.update(issues).set({ checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, f.issue.id));
+    await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: run.id,
+      status: "released", leasePolicy: "ephemeral" });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await advance(31_000);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({
+      checkoutRunId: null, executionRunId: null,
+    });
+    expect((await getRun(run.id)).status).toBe("cancelled");
     expect(coordinator.nextWakeAt()).toBeNull();
   });
 
