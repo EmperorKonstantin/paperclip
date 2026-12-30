@@ -4861,6 +4861,7 @@ export async function runChildProcess(
       startedAt: string;
     }) => Promise<void>;
     terminalResultCleanup?: TerminalResultCleanupOptions;
+    processAgentId?: string;
     stdin?: string;
     remoteExecution?: RemoteExecutionSpec | null;
     localProcessSandbox?: LocalProcessSandboxOptions | null;
@@ -4921,7 +4922,11 @@ export async function runChildProcess(
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
         }
-        const child = spawn(target.command, target.args, {
+        const daemon = process.env.PAPERCLIP_UNTZR_DAEMON_AGENT_ID;
+        const coordinator = daemon && opts.processAgentId === daemon;
+        const isolated = !coordinator && !opts.remoteExecution && process.env.PAPERCLIP_UNTZR_WORKER_PROFILE === "e2-standard-2-v1";
+        const child = spawn(isolated ? "/usr/bin/python3" : target.command,
+          isolated ? ["-I", "-S", "/usr/local/lib/untzr-worker.py", target.command, ...target.args] : target.args, {
           cwd: target.cwd ?? opts.cwd,
           env: childEnv,
           detached: process.platform !== "win32",

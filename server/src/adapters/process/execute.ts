@@ -96,7 +96,7 @@ async function executeProcess(ctx: AdapterExecutionContext): Promise<AdapterExec
       env.PAPERCLIP_CONNECTION_INSTRUCTIONS_FILE = instructionsFile;
     }
     proc = await runChildProcess(runId, command, args, {
-      cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn,
+      cwd, env, timeoutSec, graceSec, onLog, onSpawn: ctx.onSpawn, processAgentId: agent.id,
     });
   } finally {
     if (instructionsDirectory) await rm(instructionsDirectory, { recursive: true, force: true });

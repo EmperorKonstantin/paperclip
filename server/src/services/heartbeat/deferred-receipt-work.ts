@@ -25,6 +25,7 @@ export function registerDeferredReceiptWork(
     subscribeRefresh?(refresh: () => void): () => void;
   },
   canRun: () => boolean,
+  operatorOnly = false,
 ) {
   let unsubscribeRefresh: (() => void) | undefined;
   function releaseRefresh() {
@@ -73,6 +74,7 @@ export function registerDeferredReceiptWork(
               and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
         };
         const eligible = and(
+          operatorOnly ? operatorRetry : undefined,
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
           scope?.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
           kind === "native" ? and(
@@ -161,7 +163,7 @@ export function registerDeferredReceiptWork(
       },
     }, canRun);
   }
-  const workers = [register("deferred"), register("task_chat"), register("native")];
+  const workers = operatorOnly ? [register("deferred")] : [register("deferred"), register("task_chat"), register("native")];
   unsubscribeRefresh = owner.subscribeRefresh?.(() => { for (const worker of workers) worker.refresh(); });
   return { ready: Promise.all(workers.map(worker => worker.ready)),
     wake() { for (const worker of workers) worker.invalidate(); },

@@ -114,7 +114,7 @@ describe("deferred receipt durable dispatch", () => {
     await coordinator.stop(); await heartbeat.drainActiveRunExecutions();
     for (const stop of extraStops.splice(0)) await stop();
     await Promise.all([...lifecycleWorkers].map(worker => worker.stop())); lifecycleWorkers.clear();
-    vi.useRealTimers(); vi.restoreAllMocks(); expect(errors).toEqual([]);
+    vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks(); expect(errors).toEqual([]);
   });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temporary?.cleanup(); });
   async function fixture() {
@@ -373,10 +373,19 @@ describe("deferred receipt durable dispatch", () => {
     await finish(f.issue.id);
     await quiet();
   });
-  it("dispatches an ordinary committed task Retry into saved process output", async () => {
+  it.each([false, true])("dispatches one committed task Retry into saved process output (manual=%s)", async manual => {
     const f = await fixture();
-    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain).ready;
-    await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+    vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", manual ? "false" : "true");
+    if (manual) {
+      for (const [key, value] of Object.entries({ PROFILE: "e2-standard-2-v1", SLOTS: "1", MEMORY_MIB: "3584", TEST_THREADS: "1" }))
+        vi.stubEnv("PAPERCLIP_UNTZR_WORKER_" + key, value);
+      vi.stubEnv("PAPERCLIP_UNTZR_MIN_AVAILABLE_MIB", "1536");
+      vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", f.agent.id);
+    }
+    await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain, manual).ready;
+    if (!manual) {
+      await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;
+    }
     await heartbeat.registerScheduledRetryCancellationWork(coordinator, () => !drain).ready;
     const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issue.id, actorId: f.actorId,
       observedRunId: f.source.id, idempotencyKey: randomUUID() });

@@ -489,7 +489,7 @@ export async function executeNativeCodexRunner(input: {
     prepared.queueCommand("turn.start", { text: input.prompt }, `turn_${input.runId}`);
   }
 
-  const child = spawn(binary, buildNativeRunnerArguments({
+  const runnerArgs = buildNativeRunnerArguments({
     connectUrl: prepared.connectUrl,
     stateDirectory: runnerStateDirectory,
     runnerInstanceId: input.runnerInstanceId,
@@ -500,7 +500,10 @@ export async function executeNativeCodexRunner(input: {
     itemId: input.itemId,
     runnerDigest,
     maxRuntimeMs: input.timeoutMs,
-  }), {
+  });
+  const isolated = process.env.PAPERCLIP_UNTZR_WORKER_PROFILE === "e2-standard-2-v1";
+  const child = spawn(isolated ? "/usr/bin/python3" : binary,
+    isolated ? ["-I", "-S", "/usr/local/lib/untzr-worker.py", binary, ...runnerArgs] : runnerArgs, {
     cwd: input.cwd,
     detached: process.platform !== "win32",
     env: {

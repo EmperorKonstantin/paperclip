@@ -406,6 +406,7 @@ export function healthRoutes(
         })
       : undefined;
 
+    const workerHealth = req.app.locals.workerCapacity ? { workerCapacity: req.app.locals.workerCapacity } : {};
     if (!exposeFullDetails) {
       const redactedDatabaseBackup = databaseBackup ? redactedDatabaseBackupHealth(databaseBackup) : undefined;
       const redactedWarnings = redactedDatabaseBackup?.warnings.length ? redactedDatabaseBackup.warnings : undefined;
@@ -416,6 +417,7 @@ export function healthRoutes(
         localAiLoginSupported: supportsLocalAiLogin(opts),
         hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
         commit,
+        ...workerHealth,
         bootstrapStatus,
         bootstrapInviteActive,
         ...(redactedDatabaseBackup ? { databaseBackup: redactedDatabaseBackup } : {}),
@@ -441,6 +443,7 @@ export function healthRoutes(
       localAiLoginSupported: supportsLocalAiLogin(opts),
       hostedGoogleAiLoginSupported: supportsHostedGoogleAiLogin(opts),
       authReady: opts.authReady,
+      ...workerHealth,
       bootstrapStatus,
       bootstrapInviteActive,
       features: {

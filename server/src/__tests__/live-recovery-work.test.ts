@@ -1,3 +1,4 @@
+import { admitWorker, workerHeadroom, registerWorkerCapacity, workerWait } from "../services/heartbeat/worker-capacity.js";
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -285,6 +286,170 @@ describe("residual recovery production matrix", () => {
     expect((await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.id} <> ${run.id}`)).every(row => row.status === "failed")).toBe(true);
     await quiet();
   });
+  it("manual capacity reserves parent and host headroom independently and rejects missing limits", async () => {
+    const probe = vi.fn(async () => {});
+    const sample = (mib: number, host: number, limit = "6442450944") => workerHeadroom(async path => {
+      if (path.endsWith("memory.max")) return limit;
+      if (path.endsWith("memory.stat")) return "inactive_file 1048576";
+      if (path.endsWith("memory.current")) return String((mib + 1) * 2 ** 20);
+      return `MemAvailable: ${host * 1024} kB`;
+    }, probe);
+    expect(await sample(2048, 5120)).toBe(true);
+    probe.mockRejectedValueOnce(new Error("cancelled worker still alive"));
+    expect(await sample(512, 6000)).toBe(false);
+    expect(await sample(2049, 6000)).toBe(false);
+    expect(await sample(512, 5119)).toBe(false);
+    expect(await sample(512, 6000, "max")).toBe(false);
+    expect(await workerHeadroom(async () => { throw new Error("missing"); })).toBe(false);
+  });
+
+  it("manual capacity serializes competing agents and restores the waiting deadline after restart", async () => {
+    const first = await fixture(), second = await fixture();
+    const rows = await db.insert(heartbeatRuns).values([first, second].map(f => ({
+      companyId: f.companyId, agentId: f.agent.id, status: "queued", runtimeMode: "legacy" as const,
+    }))).returning();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    for (const [key, value] of Object.entries({ PROFILE: "e2-standard-2-v1", SLOTS: "1", MEMORY_MIB: "3584", TEST_THREADS: "1" }))
+      vi.stubEnv("PAPERCLIP_UNTZR_WORKER_" + key, value);
+    vi.stubEnv("PAPERCLIP_UNTZR_MIN_AVAILABLE_MIB", "1536");
+    try {
+      const claim = (row: typeof rows[number]) => db.transaction(async tx => {
+        if (!await admitWorker(tx, row, "process", async () => true)) return;
+        await tx.update(heartbeatRuns).set({ status: "running",
+          runnerProfileJson: { adapterDispatch: { adapterType: "process" } } }).where(eq(heartbeatRuns.id, row.id));
+      });
+      await Promise.all(rows.map(claim));
+      const updated = await db.select().from(heartbeatRuns);
+      expect(updated.filter(row => row.status === "running")).toHaveLength(1);
+      const waiting = updated.find(row => row.status === "queued")!;
+      expect(workerWait(waiting)).toEqual({ queueReason: "worker_capacity",
+        capacityRetryAt: new Date(Date.now() + 30_000).toISOString() });
+      vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", randomUUID());
+      const coordinatorRun = { ...waiting, agentId: process.env.PAPERCLIP_UNTZR_DAEMON_AGENT_ID! };
+      expect(await db.transaction(tx => admitWorker(tx, coordinatorRun, "process"))).toBe(true);
+      vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", "");
+      const busy = updated.find(row => row.status === "running")!;
+      await db.update(agents).set({ adapterType: "http" }).where(eq(agents.id, busy.agentId));
+      await claim(waiting);
+      expect((await getRun(waiting.id)).status).toBe("queued");
+      const dispatch = vi.fn(async () => claim(waiting));
+      await registerWorkerCapacity(db, coordinator, dispatch, () => true).ready;
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.status, "running"));
+      await advance(65_000);
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith(waiting.agentId, waiting.id);
+      expect(workerWait(await getRun(waiting.id))).toEqual({});
+      expect(coordinator.nextWakeAt()).toBeNull();
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("manual recovery reconciles a stranded agent after its failed run lost the controller", async () => {
+    const f = await fixture(), old = new Date(Date.now() - 6 * 60_000);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      status: "failed", errorCode: "process_lost", finishedAt: old });
+    await db.update(agents).set({ status: "running", updatedAt: old }).where(eq(agents.id, f.agent.id));
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await vi.waitFor(async () => expect((await db.select().from(agents).where(eq(agents.id, f.agent.id)))[0].status)
+      .not.toBe("running"));
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
+  it.each([false, true])("manual recovery respects moved issue and wake ownership (wake moved=%s)", async moved => {
+    const f = await fixture();
+    const [old, next] = await db.insert(heartbeatRuns).values(["failed", "queued"].map(status => ({
+      companyId: f.companyId, agentId: f.agent.id, status, runtimeMode: "legacy" as const,
+      ...(status === "failed" ? { errorCode: "process_lost", resultJson: { manualRelease: "pending" } } : {}),
+    }))).returning();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agent.id,
+      runId: moved ? next.id : old.id, status: "claimed", source: "automation", reason: "manual-restart",
+      requestedByActorType: "system", requestedByActorId: f.actorId, payload: { issueId: f.issue.id } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(eq(heartbeatRuns.id, old.id));
+    await db.update(issues).set({ checkoutRunId: moved ? old.id : next.id, executionRunId: next.id })
+      .where(eq(issues.id, f.issue.id));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await advance(31_000);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0].status)
+      .toBe(moved ? "claimed" : "failed");
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0])
+      .toMatchObject({ checkoutRunId: moved ? null : next.id, executionRunId: next.id });
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
+  it("manual recovery finishes an interrupted checkout release after lease cleanup, preserving a new owner", async () => {
+    const f = await fixture();
+    const [failed, replacement] = await db.insert(heartbeatRuns).values(["failed", "queued"].map(status => ({
+      companyId: f.companyId, agentId: f.agent.id, status, runtimeMode: "legacy" as const,
+      ...(status === "failed" ? { errorCode: "process_lost", resultJson: { manualRelease: "pending" } } : {}),
+    }))).returning();
+    await db.update(issues).set({ checkoutRunId: failed.id, executionRunId: replacement.id }).where(eq(issues.id, f.issue.id));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await advance(31_000);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({
+      checkoutRunId: null, executionRunId: replacement.id,
+    });
+    expect((await getRun(replacement.id)).status).toBe("queued");
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
+  it.each(["absent", "revoked", "live", "unknown"])(
+    "manual recovery releases a cancelled checkout only for a settled controller (%s)", async owner => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id,
+      runtimeMode: "legacy", status: "cancelled", controllerBootId: randomUUID(),
+      // Lease revocation rotates the fence but preserves the original controller.
+      controllerProcess: owner === "absent" ? null : {
+        bootId: randomUUID(), pid: owner === "live" ? process.pid : process.pid + 10_000_000,
+        hostHash: owner === "unknown" ? "unknown" : currentProcessSpaceHash(), processStartedAt: null,
+      },
+      controllerLeaseExpiresAt: new Date(0), executionStage: "preparing" }).returning();
+    await db.update(issues).set({ checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, f.issue.id));
+    await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: run.id,
+      status: "released", leasePolicy: "ephemeral" });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await advance(31_000);
+    const issue = (await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0];
+    if (owner === "live" || owner === "unknown") {
+      expect(issue).toMatchObject({ checkoutRunId: run.id, executionRunId: run.id });
+      expect(coordinator.nextWakeAt()).not.toBeNull();
+      return;
+    }
+    expect(issue).toMatchObject({ checkoutRunId: null, executionRunId: null });
+    expect((await getRun(run.id)).status).toBe("cancelled");
+    expect(coordinator.nextWakeAt()).toBeNull();
+  });
+
+  it.each(["running", "cancelled"])("manual recovery settles a lost %s owner without replay", async status => {
+    const f = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status,
+      runtimeMode: "legacy", responsibleUserId: f.actorId, controllerBootId: randomUUID(), controllerLeaseExpiresAt: new Date(0),
+      executionStage: "preparing", startedAt: new Date(Date.now() - 360_000) }).returning();
+    await db.update(issues).set({ checkoutRunId: run.id, executionRunId: run.id }).where(eq(issues.id, f.issue.id));
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: run.id,
+      status: "active", leasePolicy: "ephemeral" }).returning();
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    work.wake();
+    await advance(31_000);
+    expect((await getRun(run.id)).status).toBe(status === "running" ? "failed" : "cancelled");
+    if (status === "running") expect((await getRun(run.id)).resultJson?.manualRelease).toBe("pending");
+    expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id)))[0].status).not.toBe("active");
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({
+      checkoutRunId: null, executionRunId: null,
+    });
+    const passesBeforeIdle = timeline.length;
+    await advance(120_000);
+    expect(timeline).toHaveLength(passesBeforeIdle);
+  });
+
   it("preserves a fresh foreign controller until exact expiry and admits one process retry across two owners", async () => {
     const f = await fixture(), expiry = new Date(Date.now() + 3_000);
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agent.id, status: "running",

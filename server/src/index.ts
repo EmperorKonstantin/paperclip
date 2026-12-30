@@ -10,6 +10,7 @@ import { bindIdleDeadlineOwner } from "./services/idle-deadline-owner.js";
 import { readIdleRetrySchedule } from "./services/heartbeat/idle-retry-schedule.js";
 import { readIdleQuotaSchedule } from "./services/heartbeat/idle-quota-schedule.js";
 import { readIdleSkillSourceSchedule } from "./services/skill-source-idle-schedule.js";
+import { manualWorkerProfile, registerWorkerCapacity, verifyWorkerBoundary, workerBoundaryHealth } from "./services/heartbeat/worker-capacity.js";
 import { registerNativeCancellationDelivery } from "./services/native-runtime/native-cancellation-delivery.js";
 import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime/native-runtime-response-delivery.js";
 import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
@@ -977,6 +978,9 @@ async function startServerWithDatabaseTeardown(
     logger,
   });
   const pluginWorkerManager = createPluginWorkerManager();
+  const manualWorkers = manualWorkerProfile();
+  if (manualWorkers && config.heartbeatSchedulerEnabled) throw new Error("Untzr workers require manual scheduling");
+  const workerVerified = manualWorkers && await verifyWorkerBoundary();
   const heartbeat = config.heartbeatSchedulerEnabled
     ? heartbeatService(db as any, { pluginWorkerManager })
     : null;
@@ -2122,7 +2126,26 @@ async function startServerWithDatabaseTeardown(
     // is still required. A failed acquire can leak a paid provider sandbox, so
     // this path registers the same startup recovery and pending-work deadlines
     // as the enabled path.
-    trackHeartbeatSchedulerWork(startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup));
+    const cleanup = startupTimeline.background("environment_lease_cleanup", startEnvironmentCleanup);
+    trackHeartbeatSchedulerWork(cleanup);
+    if (manualWorkers) {
+      const canRun = () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped && !readTaskDrain(new Date());
+      const workers = [
+        accountingHeartbeat.registerResidualRecoveryWork(deliveryWork, canRun, true),
+        accountingHeartbeat.registerDeferredReceiptWork(deliveryWork, canRun, true),
+        accountingHeartbeat.registerScheduledRetryCancellationWork(deliveryWork, canRun),
+        registerWorkerCapacity(db as any, deliveryWork, accountingHeartbeat.dispatchCapacityWaiter, canRun),
+      ];
+      const boundary = workerBoundaryHealth(workerVerified, (err) => logger.warn({ err }, "Worker isolation remains unverified"));
+      server.on("close", () => {
+        boundary.stop();
+        for (const worker of workers) void worker.stop();
+      });
+      trackHeartbeatSchedulerWork(startupTimeline.background("manual_worker_recovery", async () => {
+        await Promise.all([cleanup, ...workers.map(worker => worker.ready)]);
+        app.locals.workerCapacity = boundary.health;
+      }));
+    }
   }
   
   let idleWakeBackup: Promise<void> | null = null;

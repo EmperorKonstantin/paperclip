@@ -4782,14 +4782,15 @@ export function heartbeatService(
     computeTaskDrain,
     applyTaskDrain,
 
-    registerResidualRecoveryWork: (coordinator: Parameters<typeof registerResidualRecoveryOwner>[0], canRun: () => boolean) =>
+    dispatchCapacityWaiter: (agentId: string, runId: string) => startNextQueuedRunForAgent(agentId, false, true, runId),
+    registerResidualRecoveryWork: (coordinator: Parameters<typeof registerResidualRecoveryOwner>[0], canRun: () => boolean, manual = false) =>
       registerResidualRecoveryOwner(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
-        async () => !(await getSchedulingSuppression(true)).suppressed),
+        async () => !(await getSchedulingSuppression(true)).suppressed, manual),
     registerActiveRunSilenceWork: (coordinator: Parameters<typeof recovery.registerActiveRunSilenceWork>[0], canRun: () => boolean) =>
       recovery.registerActiveRunSilenceWork(coordinator, () => canRun() && readTaskDrain(new Date()) === null,
         async scope => recovery.scanSilentActiveRuns({ ...scope, issueCreatedAtGte: await getWorktreeExecutionCutoff() }),
         async () => !(await getSchedulingSuppression(true)).suppressed),
-    registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean) =>
+    registerDeferredReceiptWork: (coordinator: Parameters<typeof registerDeferredReceiptWork>[1], canRun: () => boolean, operatorOnly = false) =>
       registerDeferredReceiptWork(db, coordinator, {
         resume: scope => heartbeatQueue.resumeDeferredExecutionReceipts(scope),
         settleTaskChat: scope => reconcileTaskChatRetryReceipts(db, { ...scope, settleOnly: true }),
@@ -4799,7 +4800,7 @@ export function heartbeatService(
           const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
           return () => { for (const stop of unsubscribe) stop(); };
         },
-      }, () => canRun() && readTaskDrain(new Date()) === null),
+      }, () => canRun() && readTaskDrain(new Date()) === null, operatorOnly),
     readIdleWatchdogSchedule: taskWatchdogs.readIdleSchedule,
     registerProviderLimitResumeWork: (coordinator: Parameters<typeof registerProviderLimitResumeWork>[1], canRun: () => boolean,
       prepareChatRetry?: () => PrepareChatRetry | undefined) =>

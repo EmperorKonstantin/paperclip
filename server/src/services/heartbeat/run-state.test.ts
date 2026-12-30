@@ -251,6 +251,17 @@ describePostgres("heartbeat run state database wiring", () => {
     } finally { capture.flush(); await observed.$client.end(); }
   });
 
+  it("only exposes a real capacity deadline for queued issue control reads", async () => {
+    const { companyId, agent, state } = await fixture();
+    const at = new Date().toISOString();
+    const adapterDispatch = { adapterType: "process" };
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: agent.id, status: "queued",
+      runnerProfileJson: { adapterDispatch, capacityRetryAt: at } }).returning();
+    expect((await state.getRunIssueControl(run.id))?.runnerProfileJson).toEqual({ adapterDispatch, capacityRetryAt: at });
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    expect((await state.getRunIssueControl(run.id))?.runnerProfileJson).toEqual({ adapterDispatch });
+  });
+
   it("reads fresh issue control facts without transferring execution snapshots", async () => {
     const { companyId, agent, issue } = await fixture();
     const payload = randomBytes(128 * 1024).toString("base64");

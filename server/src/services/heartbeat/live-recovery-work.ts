@@ -1,8 +1,8 @@
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { settledNativeProcessCandidates } from "../native-local-process-stop.js";
-import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { agents, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { agents, agentWakeupRequests, issues, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
@@ -12,6 +12,26 @@ import { leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment
 function leaseDueAt(metadata: Record<string, unknown> | null) {
   const deferral = readLeaseReleaseDeferral(metadata);
   return deferral ? leaseReleaseRetryDueAt(deferral) : 0;
+}
+
+// A task may already point at a replacement run while the prior owner's
+// wake is still claimed. Discover each remaining obligation independently.
+function manualSettlement(db: Db) {
+  const ownsCheckout = exists(db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, heartbeatRuns.companyId),
+    or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)))));
+  const ownsWake = exists(db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, heartbeatRuns.companyId), eq(agentWakeupRequests.agentId, heartbeatRuns.agentId),
+    eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId), eq(agentWakeupRequests.runId, heartbeatRuns.id),
+    inArray(agentWakeupRequests.status, ["queued", "claimed"]))));
+  const hasEphemeralLease = exists(db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, heartbeatRuns.companyId), eq(environmentLeases.heartbeatRunId, heartbeatRuns.id),
+    eq(environmentLeases.leasePolicy, "ephemeral"))));
+  return or(
+    and(eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.errorCode, "process_lost"),
+      sql`${heartbeatRuns.resultJson}->>'manualRelease' = 'pending'`, or(ownsCheckout, ownsWake)),
+    and(eq(heartbeatRuns.status, "cancelled"), hasEphemeralLease, ownsCheckout),
+  );
 }
 
 const TERMINAL = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
@@ -32,7 +52,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
   shutdown(scope: CheckScope): Promise<unknown>;
   agent(scope: CheckScope): Promise<unknown>;
   enabled(): Promise<boolean>;
-}, canRun: () => boolean) {
+}, canRun: () => boolean, manual = false) {
   function register(queue: DeliveryQueue, kind: RunKind | "orphanLease" | "shutdown" | "agent") {
     const cursors = new Map<string, string>();
     const settledOutcomes = new Map<string, { companyId: string; parked: boolean; attempts: number; notBefore: number }>();
@@ -62,6 +82,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
               scope?.runId ? eq(environmentLeases.heartbeatRunId, scope.runId) : undefined,
               cursor ? gt(environmentLeases.id, cursor) : undefined,
               kind === "orphanLease" ? and(eq(environmentLeases.status, "active"),
+                manual ? isNotNull(environmentLeases.heartbeatRunId) : undefined,
                 or(isNull(environmentLeases.heartbeatRunId), inArray(heartbeatRuns.status, TERMINAL)))
                 : sql`${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,schema}' = 'paperclip.legacy-shutdown-workspace-settlement.v1'
                   and ${environmentLeases.metadata}#>>'{legacyShutdownWorkspaceSettlement,state}' = 'pending'`,
@@ -86,6 +107,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
             .where(and(scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
               scope?.runId ? eq(heartbeatRuns.id, scope.runId) : undefined,
               cursor ? gt(heartbeatRuns.id, cursor) : undefined,
+              manual ? eq(heartbeatRuns.runtimeMode, "legacy") : undefined,
               kind === "native" ? and(eq(heartbeatRuns.runtimeMode, "native"), inArray(heartbeatRuns.status, ["running", "failed"]),
                 legacyWorkspaceRecoveryNotMigrated(),
                 eq(nativeRunFinalizations.phase, "retryable_failure"), isNull(nativeRunFinalizations.resultId),
@@ -93,8 +115,9 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
                 : kind === "question" ? and(or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
                     pendingFailedNativeRetryCancellationCondition()),
                   sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is not null`)
-                  : and(eq(heartbeatRuns.status, "running"),
+                  : or(and(eq(heartbeatRuns.status, "running"),
                     sql`${heartbeatRuns.contextSnapshot}->'nativeQuestionCancellation' is null`),
+                    manual ? manualSettlement(db) : undefined),
             )).orderBy(asc(heartbeatRuns.id)).limit(100);
           rows = candidates.map(row => ({ id: row.id, companyId: row.companyId, dueAt: kind === "native"
             ? Math.max(Date.now(), row.nextAttemptAt?.getTime() ?? 0, row.leaseExpiresAt?.getTime() ?? 0) : Date.now() }));
@@ -174,7 +197,7 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
         const errors: unknown[] = [];
         const scope: CheckScope = { companyId: entry.companyId,
           ...(kind === "agent" ? { agentId: entry.id } : kind === "orphanLease" || kind === "shutdown"
-            ? { leaseId: entry.id } : { runId: entry.id }),
+            ? { leaseId: entry.id, ...(manual && entry.runId ? { runId: entry.runId } : {}) } : { runId: entry.id }),
           onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); },
           onError: error => { errors.push(error); },
         };
@@ -193,7 +216,11 @@ export function registerLiveRecoveryWork(db: Db, coordinator: ReturnType<typeof 
       },
     }, canRun);
   }
-  const workers = [register(DELIVERY_QUEUES.nativeProcessSessions, "native"),
+  const workers = manual ? [
+    register(DELIVERY_QUEUES.strandedAgentStatus, "agent"),
+    register(DELIVERY_QUEUES.activeExecutionRecovery, "active"),
+    register(DELIVERY_QUEUES.orphanActiveLeases, "orphanLease"),
+  ] : [register(DELIVERY_QUEUES.nativeProcessSessions, "native"),
     register(DELIVERY_QUEUES.nativeQuestionCancellations, "question"),
     register(DELIVERY_QUEUES.activeExecutionRecovery, "active"),
     register(DELIVERY_QUEUES.settledNativeProcesses, "settled"),

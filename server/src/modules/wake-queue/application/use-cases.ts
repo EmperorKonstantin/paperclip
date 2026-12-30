@@ -120,6 +120,7 @@ export type ReleaseIssueExecutionInput = {
   companyId: string;
   runId: string;
   now: Date;
+  releaseOnly?: boolean;
   suppressImmediateRecovery?: boolean;
   resumeStrandedQueue?: boolean;
 };
@@ -141,6 +142,10 @@ async function runReleaseDrain(
   const { run } = locked;
   const issue = locked.primaryIssue;
   const postCommitEffects: PostCommitEffect[] = [];
+
+  // The lock adapter has already cleared references to this exact owner.
+  // Manual recovery leaves pending receipts to their own authorization gates.
+  if (input.releaseOnly) return { outcome: { kind: "released" }, postCommitEffects };
 
   if (locked.recoveryOnly) {
     return runReleaseRecoveryTail(issue, run, ports.host, ports.transaction, input, postCommitEffects);
