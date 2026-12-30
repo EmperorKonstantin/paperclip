@@ -3256,7 +3256,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
           && !runningProcesses.has(scope.runId) && !adapterExecutionControls.has(scope.runId)) {
           const run = await getRun(scope.runId);
           if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "cancelled"
-            && (!run.processPid && !run.processGroupId || (await proveRunProcessGone(run, "legacy_run_process")).verdict === "gone")) {
+            && ((run.processPid == null && run.processGroupId == null)
+              || (await proveRunProcessGone(run, "legacy_run_process"))?.verdict === "gone")) {
             await releaseIssueExecutionAndPromote(run, { releaseOnly: true });
           }
         }

@@ -83,6 +83,7 @@ export async function runChildProcess(
   command: string,
   args: string[],
   opts: {
+    processAgentId?: string;
     cwd: string;
     env: Record<string, string>;
     timeoutSec: number;
