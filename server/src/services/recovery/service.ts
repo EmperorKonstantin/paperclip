@@ -4098,8 +4098,16 @@ export function recoveryService(
     const context = parseObject(run.contextSnapshot);
     // A manual task Retry authorizes one attempt. A successful retry that
     // leaves an open issue must not create a second automatic repair run.
-    if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false" && readNonEmptyString(context.taskRetryRequestId)) {
-      return "skipped" as const;
+    const retry = readNonEmptyString(context.taskRetryRequestId);
+    if (process.env.PAPERCLIP_UNTZR_WORKER_PROFILE === "e2-standard-2-v1"
+      && process.env.HEARTBEAT_SCHEDULER_ENABLED === "false" && retry) {
+      const [receipt] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.reason, "task_retry"),
+        eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.status, "coalesced"),
+        sql`${agentWakeupRequests.id}::text = ${retry}`,
+      )).limit(1);
+      if (receipt) return "skipped" as const;
     }
     const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
     if (!issueId) return "skipped" as const;

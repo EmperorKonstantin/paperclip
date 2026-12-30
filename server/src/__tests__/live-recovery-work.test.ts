@@ -1,4 +1,4 @@
-import { admitWorker, registerWorkerCapacity, workerWait } from "../services/heartbeat/worker-capacity.js";
+import { admitWorker, workerHeadroom, registerWorkerCapacity, workerWait } from "../services/heartbeat/worker-capacity.js";
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -286,6 +286,20 @@ describe("residual recovery production matrix", () => {
     expect((await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.id} <> ${run.id}`)).every(row => row.status === "failed")).toBe(true);
     await quiet();
   });
+  it("manual capacity reserves parent and host headroom independently and rejects missing limits", async () => {
+    const sample = (mib: number, host: number, limit = "6442450944") => workerHeadroom(async path => {
+      if (path.endsWith("memory.max")) return limit;
+      if (path.endsWith("memory.stat")) return "inactive_file 1048576";
+      if (path.endsWith("memory.current")) return String((mib + 1) * 2 ** 20);
+      return `MemAvailable: ${host * 1024} kB`;
+    });
+    expect(await sample(2048, 5120)).toBe(true);
+    expect(await sample(2049, 6000)).toBe(false);
+    expect(await sample(512, 5119)).toBe(false);
+    expect(await sample(512, 6000, "max")).toBe(false);
+    expect(await workerHeadroom(async () => { throw new Error("missing"); })).toBe(false);
+  });
+
   it("manual capacity serializes competing agents and restores the waiting deadline after restart", async () => {
     const first = await fixture(), second = await fixture();
     const rows = await db.insert(heartbeatRuns).values([first, second].map(f => ({
@@ -297,8 +311,9 @@ describe("residual recovery production matrix", () => {
     vi.stubEnv("PAPERCLIP_UNTZR_MIN_AVAILABLE_MIB", "1536");
     try {
       const claim = (row: typeof rows[number]) => db.transaction(async tx => {
-        if (!await admitWorker(tx, row, "process", async () => "MemAvailable: 4194304 kB")) return;
-        await tx.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, row.id));
+        if (!await admitWorker(tx, row, "process", async () => true)) return;
+        await tx.update(heartbeatRuns).set({ status: "running",
+          runnerProfileJson: { adapterDispatch: { adapterType: "process" } } }).where(eq(heartbeatRuns.id, row.id));
       });
       await Promise.all(rows.map(claim));
       const updated = await db.select().from(heartbeatRuns);
@@ -310,6 +325,10 @@ describe("residual recovery production matrix", () => {
       const coordinatorRun = { ...waiting, agentId: process.env.PAPERCLIP_UNTZR_DAEMON_AGENT_ID! };
       expect(await db.transaction(tx => admitWorker(tx, coordinatorRun, "process"))).toBe(true);
       vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", "");
+      const busy = updated.find(row => row.status === "running")!;
+      await db.update(agents).set({ adapterType: "http" }).where(eq(agents.id, busy.agentId));
+      await claim(waiting);
+      expect((await getRun(waiting.id)).status).toBe("queued");
       const dispatch = vi.fn(async () => claim(waiting));
       await registerWorkerCapacity(db, coordinator, dispatch, () => true).ready;
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.status, "running"));
@@ -318,6 +337,24 @@ describe("residual recovery production matrix", () => {
       expect(workerWait(await getRun(waiting.id))).toEqual({});
       expect(coordinator.nextWakeAt()).toBeNull();
     } finally { vi.unstubAllEnvs(); }
+  });
+
+  it("manual recovery finishes an interrupted checkout release after lease cleanup, preserving a new owner", async () => {
+    const f = await fixture();
+    const [failed, replacement] = await db.insert(heartbeatRuns).values(["failed", "queued"].map(status => ({
+      companyId: f.companyId, agentId: f.agent.id, status, runtimeMode: "legacy" as const,
+      ...(status === "failed" ? { errorCode: "process_lost", resultJson: { manualRelease: "pending" } } : {}),
+    }))).returning();
+    await db.update(issues).set({ checkoutRunId: failed.id, executionRunId: replacement.id }).where(eq(issues.id, f.issue.id));
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const work = heartbeat.registerResidualRecoveryWork(coordinator, () => true, true);
+    await work.ready;
+    await advance(31_000);
+    expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({
+      checkoutRunId: null, executionRunId: replacement.id,
+    });
+    expect((await getRun(replacement.id)).status).toBe("queued");
+    expect(coordinator.nextWakeAt()).toBeNull();
   });
 
   it.each(["running", "cancelled"])("manual recovery settles a lost %s owner without replay", async status => {
@@ -334,6 +371,7 @@ describe("residual recovery production matrix", () => {
     work.wake();
     await advance(31_000);
     expect((await getRun(run.id)).status).toBe(status === "running" ? "failed" : "cancelled");
+    if (status === "running") expect((await getRun(run.id)).resultJson?.manualRelease).toBe("pending");
     expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id)))[0].status).not.toBe("active");
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
     expect((await db.select().from(issues).where(eq(issues.id, f.issue.id)))[0]).toMatchObject({

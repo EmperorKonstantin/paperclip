@@ -2979,6 +2979,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
                 resultJson: {
                   ...parseObject(run.resultJson),
                   processLossDiagnostic,
+                  // Persist the obligation atomically with settlement. Exact issue
+                  // references act as the completion record on a second restart.
+                  ...(options.manual ? { manualRelease: "pending" } : {}),
                   ...(restartInterruptedBeforeDispatch
                     ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
                     : {}),
@@ -3231,7 +3234,26 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     return registerLiveRecoveryWork(db, coordinator, {
       native: scope => resumeRetryableNativeProcessSessions(scope),
       question: recoverQuestionCancellationRequests,
-      active: scope => recoverActiveExecutions(scope, { manual }),
+      active: async scope => {
+        if (manual && scope.runId) {
+          const run = await getRun(scope.runId);
+          if (run?.companyId === scope.companyId && run.runtimeMode === "legacy" && run.status === "failed"
+            && run.errorCode === "process_lost" && run.resultJson?.manualRelease === "pending") {
+            if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id) || adapterExecutionControls.has(run.id)) {
+              scope.onDeferredDeadline(Date.now() + 30_000);
+              return;
+            }
+            await setWakeupStatus(run.wakeupRequestId, "failed", {
+              finishedAt: run.finishedAt ?? new Date(), error: run.error ?? "process_lost",
+            });
+            await releaseEnvironmentLeasesForRun({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
+              status: run.status, failureReason: run.error ?? undefined });
+            await releaseIssueExecutionAndPromote(run, { releaseOnly: true });
+            return;
+          }
+        }
+        return recoverActiveExecutions(scope, { manual });
+      },
       settled: async scope => {
         if (!scope.runId || activeRunExecutions.has(scope.runId) || runningProcesses.has(scope.runId)
           || adapterExecutionControls.has(scope.runId)) {

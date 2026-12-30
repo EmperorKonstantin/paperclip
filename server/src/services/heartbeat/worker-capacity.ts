@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
-import { agents, agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, eq, exists, inArray, ne, or, sql } from "drizzle-orm";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -39,27 +39,46 @@ type Scope = { companyId: string; id: string };
 type Entry = Scope & { agentId: string; dueAt: number; queuedAt: number };
 const retryAt = sql<string>`${heartbeatRuns.runnerProfileJson}->>'capacityRetryAt'`;
 
+// Inside Docker's private cgroup namespace the root is the controller leaf.
+// The host helper verifies the shared 6144 MiB parent. Allow a full worker
+// plus 512 MiB controller growth, discounting only reclaimable inactive file.
+export async function workerHeadroom(read = (path: string) => readFile(path, "utf8")) {
+  try {
+    const [memory, current, stats, limit] = await Promise.all([
+      read("/proc/meminfo"), read("/sys/fs/cgroup/memory.current"),
+      read("/sys/fs/cgroup/memory.stat"), read("/sys/fs/cgroup/memory.max"),
+    ]);
+    const available = Number(/^MemAvailable:\s+(\d+) kB$/m.exec(memory)?.[1]);
+    const inactive = Number(/^inactive_file (\d+)$/m.exec(stats)?.[1]);
+    const used = Number(current.trim());
+    return Number(limit.trim()) === 6144 * 2 ** 20 && used > 0 && inactive <= used
+      && used - inactive <= 2048 * 2 ** 20 && available >= (3584 + 1536) * 1024;
+  } catch {
+    return false;
+  }
+}
+
 // The slot is shared by controllers on this single-host installation. Never
 // return another company's run identity or derive authority from its metadata.
 export async function admitWorker(tx: Pick<Db, "select" | "update" | "execute">, run: Scope & { agentId: string },
-  adapterType: string, readMemory = () => readFile("/proc/meminfo", "utf8")) {
+  adapterType: string, hasHeadroom = workerHeadroom) {
   if (!manualWorkerProfile() || !localAdapters.includes(adapterType)) return true;
   const daemon = process.env.PAPERCLIP_UNTZR_DAEMON_AGENT_ID;
   if (adapterType === "process" && daemon && daemon === run.agentId) return true;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext('paperclip.worker.capacity'))`);
+  // Running work keeps its dispatch identity even when the agent is edited.
+  // Older rows with no recorded identity conservatively hold the slot.
+  const dispatched = sql<string>`coalesce(${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}', '')`;
   const [busy] = await tx.select({ busy: sql`true` }).from(heartbeatRuns)
-    .innerJoin(agents, and(eq(heartbeatRuns.agentId, agents.id), eq(heartbeatRuns.companyId, agents.companyId)))
-    .where(and(eq(heartbeatRuns.status, "running"), inArray(agents.adapterType, localAdapters),
-      daemon ? or(ne(agents.id, daemon), ne(agents.adapterType, "process")) : undefined)).limit(1);
+    .where(and(eq(heartbeatRuns.status, "running"), inArray(dispatched, [...localAdapters, ""]),
+      daemon ? or(ne(heartbeatRuns.agentId, daemon), ne(dispatched, "process")) : undefined)).limit(1);
   // An incoming claim cannot jump ahead of a waiting agent. Give each
   // deadline a bounded turn, so a paused agent cannot reserve the slot.
   const [waiting] = busy ? [] : await tx.select({ own: sql<boolean>`${heartbeatRuns.id} = ${run.id}::uuid` })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.status, "queued"),
       sql`${retryAt} >= ${new Date(Date.now() - 15_000).toISOString()}`))
     .orderBy(retryAt, heartbeatRuns.createdAt, heartbeatRuns.id).limit(1);
-  const memory = await readMemory();
-  const available = Number(/^MemAvailable:\s+(\d+) kB$/m.exec(memory)?.[1] ?? 0);
-  if (!busy && (!waiting || waiting.own) && available >= 1536 * 1024) return true;
+  if (!busy && (!waiting || waiting.own) && await hasHeadroom()) return true;
   const at = new Date(Date.now() + 30_000).toISOString();
   await tx.update(heartbeatRuns).set({
     runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb)

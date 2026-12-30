@@ -376,6 +376,12 @@ describe("deferred receipt durable dispatch", () => {
   it.each([false, true])("dispatches one committed task Retry into saved process output (manual=%s)", async manual => {
     const f = await fixture();
     vi.stubEnv("HEARTBEAT_SCHEDULER_ENABLED", manual ? "false" : "true");
+    if (manual) {
+      for (const [key, value] of Object.entries({ PROFILE: "e2-standard-2-v1", SLOTS: "1", MEMORY_MIB: "3584", TEST_THREADS: "1" }))
+        vi.stubEnv("PAPERCLIP_UNTZR_WORKER_" + key, value);
+      vi.stubEnv("PAPERCLIP_UNTZR_MIN_AVAILABLE_MIB", "1536");
+      vi.stubEnv("PAPERCLIP_UNTZR_DAEMON_AGENT_ID", f.agent.id);
+    }
     await heartbeat.registerDeferredReceiptWork(coordinator, () => !drain, manual).ready;
     if (!manual) {
       await heartbeat.registerRunDispatchWork(coordinator, () => !drain).ready;

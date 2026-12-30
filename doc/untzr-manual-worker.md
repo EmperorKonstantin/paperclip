@@ -37,9 +37,15 @@ peak and the host services.
 | memory.oom.group | 1 |
 | cpu.max | 100000 100000 |
 
-An 8192 MiB host has 4608 MiB outside the worker allowance. After reserving
-1536 MiB, the planning allowance for the controller and other services is
-3072 MiB. These are budget calculations. On the resized pilot the guest reported 7947 MiB usable and 6784 MiB
+For each admission, require 5120 MiB host MemAvailable to cover a full
+3584 MiB worker and 1536 MiB host reserve. Require the controller leaf's
+6144 MiB ceiling and at most 2048 MiB in use after excluding inactive
+file cache. The 6144 MiB shared parent then has room for the worker
+and another 512 MiB of controller growth. A missing or unreadable limit
+keeps the run queued. A running agent occupies the slot according to
+its dispatch record, even after its adapter changes.
+
+On the resized pilot the guest reported 7947 MiB usable and 6784 MiB
 available while idle. Across 90 eight-second samples during overlapping
 assignments before enforcement, minimum available memory was 3910 MiB.
 The cgroup peaked at 6393 MiB including cache, with sampled anonymous
